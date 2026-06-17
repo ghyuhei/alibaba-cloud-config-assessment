@@ -166,6 +166,7 @@ alibaba-cloud-config-assessment/
 ├── references/
 │   ├── assessment-model.md      # 3観点×ドメインの評価軸(RAM/RD/監査/CSPM/KMS/ネットワーク)
 │   ├── external-exposure.md     # 外部公開ベクタ総点検(最優先)
+│   ├── attack-paths.md          # 複合リスク(toxic combination)/attack pathとseverityエスカレーション
 │   ├── cost-optimization.md     # コスト最適化の検出・影響・検証
 │   ├── evidence-commands.md     # 読み取り専用 aliyun/ossutil コマンド
 │   ├── finding-taxonomy.md      # finding ID/severity/confidence/アンチパターン

@@ -22,6 +22,7 @@
 - Source: Alibaba Cloud公式ドキュメント or 組織ポリシー(該当時)
 - ExternalExposure: true/false（外部公開ベクタなら true。レポート先頭の外部公開サマリに集約）
 - EstimatedSavings: 月額オーダーの削減見込み（costのみ）
+- RelatedTo: 関連finding IDの配列（複合リスク/attack path。`attack-paths.md`。HTMLで相互リンク化）
 ```
 
 証跡がない推論は `Confidence: Low` にし、追加確認を明記する。Expectedの根拠がユーザー要件ではなくAlibaba Cloud推奨/CISだけなら、それも明記する。
@@ -84,6 +85,10 @@
 - `EVIDENCE-`: 評価不能・権限不足・証跡欠落。
 
 `EVIDENCE-*` は単なる注意ではない。未評価範囲が外部公開・rootアカウント・管理アカウント・監査ログ基盤に関わる場合は、原則Medium以上。外部公開や監査の中核が評価不能ならHighを検討する。
+
+## 複合リスク（attack path / toxic combination）
+
+単発では Medium/High でも、**外部到達 → 資格情報奪取 → 横展開 → データ/統制破壊**まで連鎖するなら、起点findingを **High〜Critical** に引き上げる。連鎖を構成するfindingは互いに `relatedTo` で繋ぐ。判断軸と代表パターンは `attack-paths.md`。到達性・権限が証跡で確認できない部分は連鎖を誇張せず `EVIDENCE-*` と `confidence` 低下で示す。
 
 ## Confidence
 

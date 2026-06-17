@@ -54,7 +54,7 @@ HTMLレポートは各findingに**対応ステータス**と**コメント**を�
 2. **証跡を集める** — Artifact reviewなら該当ファイルを読む。live assessmentなら `scripts/collect_evidence.py`(まず `--dry-run`)または `references/evidence-commands.md` の読み取り専用コマンドを使う。失敗したAPIは「権限不足」「サービス未有効」「region違い」「partition違い」「CLI未対応」を分けて記録する。
 3. **あるべき設定を固定する** — 優先順位は、ユーザー/組織の明示要件・規制(等保2.0/PCI/ISO等)→ 既存IaC/設計 → Alibaba Cloud公式仕様 → Alibaba Cloud Well-Architected / CIS / セキュリティベストプラクティス → 運用成熟度。未確定ならfindingではなく `Assumption` か `EVIDENCE-*` にし、`Confidence` を下げる。
 4. **構造を描く** — RAM(root/ユーザー/AK/MFA/policy)、Resource Directory(folder/Control Policy/委任管理)、ネットワーク(VPC/安全组/EIP/LB)、データ(OSS/RDS/Redis/KMS)、監査(ActionTrail/SLS/Cloud Config)、検知(Security Center)。
-5. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。
+5. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。**複数の弱点が連鎖する経路は `references/attack-paths.md`(複合リスク/toxic combination)で評価し、`relatedTo` で繋いで連鎖severityに引き上げる。**
 6. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を生成する。その後:
 
    ```bash
@@ -106,6 +106,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
 
 - `references/assessment-model.md` — 3観点 × ドメインの評価軸と合格基準。China/Intlの差分。
 - `references/external-exposure.md` — 外部公開ベクタの総点検(最優先)。検知・あるべき状態・severity指針。
+- `references/attack-paths.md` — 複合リスク(toxic combination)/attack pathの評価とseverityエスカレーション。`relatedTo` の使い方。
 - `references/cost-optimization.md` — コスト最適化の検出・影響・検証・注意。
 - `references/evidence-commands.md` — 読み取り専用 `aliyun`/`ossutil` コマンド、preflight、エンドポイント、失敗時の読み解き。
 - `references/finding-taxonomy.md` — finding ID、severity、confidence、出力粒度、アンチパターン。

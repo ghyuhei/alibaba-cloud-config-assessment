@@ -33,11 +33,19 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 READ_TIMEOUT_SECONDS = 90
 REGION_RE = re.compile(r"^[a-z]{2,}-[a-z0-9-]+$")
+# Transient server-side conditions worth retrying with backoff (read-only, so
+# retries are always safe). Matched case-insensitively against stderr.
+RETRYABLE_RE = re.compile(
+    r"Throttling|RequestThrottled|ServiceUnavailable|InternalError|"
+    r"SDK\.ServerUnreachable|i/o timeout|connection reset|Client\.Timeout",
+    re.IGNORECASE,
+)
 # ossutil read-only subcommands we are willing to run.
 OSSUTIL_READONLY = {"ls", "stat", "bucket-policy"}
 
@@ -57,42 +65,63 @@ def safe_path_part(part: str) -> str:
 # Dynamic per-resource expansions (security group rules, per-user access keys,
 # OSS bucket stat) are handled separately after the relevant list call.
 # --------------------------------------------------------------------------
+# Each list step carries an ``items`` path = where the array lives in the JSON
+# response, so the paginator can merge every page and report coverage. Steps
+# without ``items`` are single-shot reads (GetCallerIdentity, GetPasswordPolicy…).
 GLOBAL_STEPS: list[dict[str, Any]] = [
     {"label": "identity/caller-identity", "product": "sts", "action": "GetCallerIdentity"},
-    {"label": "ram/users", "product": "ram", "action": "ListUsers"},
-    {"label": "ram/groups", "product": "ram", "action": "ListGroups"},
+    {"label": "ram/users", "product": "ram", "action": "ListUsers", "items": ("Users", "User")},
+    {"label": "ram/groups", "product": "ram", "action": "ListGroups", "items": ("Groups", "Group")},
     {"label": "ram/password-policy", "product": "ram", "action": "GetPasswordPolicy"},
     {"label": "ram/policies-system", "product": "ram", "action": "ListPolicies",
-     "params": {"PolicyType": "System"}},
+     "params": {"PolicyType": "System"}, "items": ("Policies", "Policy")},
     {"label": "ram/policies-custom", "product": "ram", "action": "ListPolicies",
-     "params": {"PolicyType": "Custom"}},
+     "params": {"PolicyType": "Custom"}, "items": ("Policies", "Policy")},
     {"label": "resourcedirectory/get", "product": "resourcemanager", "action": "GetResourceDirectory"},
     {"label": "resourcedirectory/control-policies-custom", "product": "resourcemanager",
-     "action": "ListControlPolicies", "params": {"PolicyType": "Custom"}},
+     "action": "ListControlPolicies", "params": {"PolicyType": "Custom"},
+     "items": ("ControlPolicies", "ControlPolicy")},
 ]
 
 # Steps that need the resource directory to be enabled (added only if RD present
 # and --include-rd-members is set).
 RD_MEMBER_STEPS: list[dict[str, Any]] = [
-    {"label": "resourcedirectory/accounts", "product": "resourcemanager", "action": "ListAccounts"},
-    {"label": "config/aggregators", "product": "config", "action": "ListAggregators"},
+    {"label": "resourcedirectory/accounts", "product": "resourcemanager", "action": "ListAccounts",
+     "items": ("Accounts", "Account")},
+    {"label": "config/aggregators", "product": "config", "action": "ListAggregators",
+     "items": ("AggregatorsResult", "Aggregators")},
 ]
 
 # PageSize/MaxResults raise the default page (often 10) toward the documented max.
-# These are first-page snapshots; see _finalize() coverageNote for the truncation caveat.
+# The paginator follows PageNumber/Marker/NextToken across pages; see _finalize()
+# coverage for any list that still hit --max-pages.
 REGIONAL_STEPS: list[dict[str, Any]] = [
-    {"label": "ecs/instances", "product": "ecs", "action": "DescribeInstances", "params": {"PageSize": 100}},
-    {"label": "ecs/security-groups", "product": "ecs", "action": "DescribeSecurityGroups", "params": {"PageSize": 100}},
-    {"label": "ecs/disks", "product": "ecs", "action": "DescribeDisks", "params": {"PageSize": 100}},
-    {"label": "vpc/vpcs", "product": "vpc", "action": "DescribeVpcs", "params": {"PageSize": 50}},
-    {"label": "vpc/eip-addresses", "product": "vpc", "action": "DescribeEipAddresses", "params": {"PageSize": 100}},
-    {"label": "vpc/nat-gateways", "product": "vpc", "action": "DescribeNatGateways", "params": {"PageSize": 50}},
-    {"label": "slb/load-balancers", "product": "slb", "action": "DescribeLoadBalancers"},
-    {"label": "alb/load-balancers", "product": "alb", "action": "ListLoadBalancers", "params": {"MaxResults": 100}},
-    {"label": "rds/db-instances", "product": "rds", "action": "DescribeDBInstances", "params": {"PageSize": 100}},
-    {"label": "redis/instances", "product": "r-kvstore", "action": "DescribeInstances", "params": {"PageSize": 100}},
-    {"label": "kms/keys", "product": "kms", "action": "ListKeys", "params": {"PageSize": 100}},
-    {"label": "config/rules", "product": "config", "action": "ListConfigRules", "params": {"MaxResults": 100}},
+    {"label": "ecs/instances", "product": "ecs", "action": "DescribeInstances",
+     "params": {"PageSize": 100}, "items": ("Instances", "Instance")},
+    {"label": "ecs/security-groups", "product": "ecs", "action": "DescribeSecurityGroups",
+     "params": {"PageSize": 100}, "items": ("SecurityGroups", "SecurityGroup")},
+    {"label": "ecs/disks", "product": "ecs", "action": "DescribeDisks",
+     "params": {"PageSize": 100}, "items": ("Disks", "Disk")},
+    {"label": "vpc/vpcs", "product": "vpc", "action": "DescribeVpcs",
+     "params": {"PageSize": 50}, "items": ("Vpcs", "Vpc")},
+    {"label": "vpc/eip-addresses", "product": "vpc", "action": "DescribeEipAddresses",
+     "params": {"PageSize": 100}, "items": ("EipAddresses", "EipAddress")},
+    {"label": "vpc/nat-gateways", "product": "vpc", "action": "DescribeNatGateways",
+     "params": {"PageSize": 50}, "items": ("NatGateways", "NatGateway")},
+    {"label": "slb/load-balancers", "product": "slb", "action": "DescribeLoadBalancers",
+     "items": ("LoadBalancers", "LoadBalancer")},
+    {"label": "alb/load-balancers", "product": "alb", "action": "ListLoadBalancers",
+     "params": {"MaxResults": 100}, "items": ("LoadBalancers",)},
+    {"label": "nlb/load-balancers", "product": "nlb", "action": "ListLoadBalancers",
+     "params": {"MaxResults": 100}, "items": ("LoadBalancers",)},
+    {"label": "rds/db-instances", "product": "rds", "action": "DescribeDBInstances",
+     "params": {"PageSize": 100}, "items": ("Items", "DBInstance")},
+    {"label": "redis/instances", "product": "r-kvstore", "action": "DescribeInstances",
+     "params": {"PageSize": 100}, "items": ("Instances", "KVStoreInstance")},
+    {"label": "kms/keys", "product": "kms", "action": "ListKeys",
+     "params": {"PageSize": 100}, "items": ("Keys", "Key")},
+    {"label": "config/rules", "product": "config", "action": "ListConfigRules",
+     "params": {"MaxResults": 100}, "items": ("ConfigRules", "ConfigRuleList")},
 ]
 
 
@@ -103,6 +132,10 @@ class Collector:
         self.raw = self.out / "raw"
         self.errors: list[dict[str, Any]] = []
         self.commands: list[dict[str, Any]] = []
+        # Coverage gaps are first-class: anything that may cause a FALSE NEGATIVE
+        # (truncated list, skipped scope) is recorded so the assessment can raise
+        # an EVIDENCE-* finding instead of silently reporting "clean".
+        self.coverage_gaps: list[dict[str, Any]] = []
         self.cli_version: str | None = None
         self.out.mkdir(parents=True, exist_ok=True)
         self.raw.mkdir(parents=True, exist_ok=True)
@@ -150,22 +183,37 @@ class Collector:
             return None
 
         env = os.environ.copy()
-        try:
-            proc = subprocess.run(
-                cmd, check=False, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=self.args.timeout, env=env,
-            )
-        except subprocess.TimeoutExpired:
-            record.update({"ok": False, "error": "timeout", "timeoutSeconds": self.args.timeout})
-            self._record_error(label, record)
-            return None
-        except FileNotFoundError:
-            record.update({"ok": False, "error": "aliyun CLI not found on PATH"})
-            self._record_error(label, record)
-            return None
+        proc = None
+        attempts = 0
+        for attempt in range(self.args.max_retries + 1):
+            attempts = attempt + 1
+            try:
+                proc = subprocess.run(
+                    cmd, check=False, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=self.args.timeout, env=env,
+                )
+            except subprocess.TimeoutExpired:
+                if attempt < self.args.max_retries:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                record.update({"ok": False, "error": "timeout",
+                               "timeoutSeconds": self.args.timeout, "attempts": attempts})
+                self._record_error(label, record)
+                return None
+            except FileNotFoundError:
+                record.update({"ok": False, "error": "aliyun CLI not found on PATH"})
+                self._record_error(label, record)
+                return None
+            # Retry only transient, server-side conditions (safe: read-only).
+            if proc.returncode != 0 and RETRYABLE_RE.search(proc.stderr or "") \
+                    and attempt < self.args.max_retries:
+                time.sleep(min(2 ** attempt, 8))
+                continue
+            break
 
         record["returncode"] = proc.returncode
+        record["attempts"] = attempts
         record["stderr"] = (proc.stderr or "").strip()[:4000]
         record["ok"] = proc.returncode == 0
 
@@ -190,17 +238,85 @@ class Collector:
         self.errors.append({"label": label, "error": record.get("error"), "cmd": record["cmd"]})
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
 
+    # ----- pagination -----------------------------------------------------
+    def run_step(self, step: dict[str, Any], region: str | None = None) -> Any:
+        """Run one registry step. Paginated when the step declares ``items``."""
+        label = step["label"] + (f"/{region}" if region else "")
+        if "items" not in step:
+            return self.run_aliyun(label, step["product"], step["action"],
+                                   step.get("params"), region=region)
+        return self._collect_list(label, step["product"], step["action"],
+                                  step.get("params"), step["items"], region=region)
+
+    def _collect_list(self, label: str, product: str, action: str,
+                      params: dict[str, Any] | None, items_path: tuple[str, ...],
+                      region: str | None = None) -> list[Any]:
+        """Page through a read-only list call (PageNumber / Marker / NextToken)
+        and merge every item, so a resource on page N is never missed. Each page
+        is saved as ``<label>.pNN``; the merged result is saved under ``<label>``
+        with a coverageComplete flag. Bounded by ``--max-pages``."""
+        params = dict(params or {})
+        if self.args.dry_run:
+            self.run_aliyun(label, product, action, params, region=region)
+            self.commands.append({"note": f"paginated: {label} follows PageNumber/Marker/NextToken "
+                                          f"until exhausted (bounded by --max-pages={self.args.max_pages})"})
+            return []
+
+        merged: list[Any] = []
+        pages = 0
+        complete = True
+        reason = ""
+        while True:
+            page_label = label if pages == 0 else f"{label}.p{pages + 1}"
+            data = self.run_aliyun(page_label, product, action, params, region=region)
+            pages += 1
+            if not isinstance(data, dict):
+                if pages == 1:
+                    return []  # first call failed; run_aliyun already recorded the error
+                complete, reason = False, "page-error"
+                break
+            chunk = _dig(data, *items_path)
+            if isinstance(chunk, list):
+                merged.extend(chunk)
+            next_params = _next_page_params(data, params)
+            if next_params is None:
+                break  # natural end of list = complete coverage
+            if pages >= self.args.max_pages:
+                complete, reason = False, "page-limit"
+                break
+            params = next_params
+
+        if not complete:
+            self.coverage_gaps.append({
+                "label": label, "region": region, "reason": reason,
+                "pagesFetched": pages, "itemsSoFar": len(merged),
+                "detail": (f"stopped at --max-pages={self.args.max_pages}; more pages remained"
+                           if reason == "page-limit"
+                           else "a page call failed mid-pagination; the list may be incomplete"),
+            })
+        # Only write an aggregate when we actually paged (>1); a single page is
+        # already complete and run_aliyun's per-call raw (with .data) suffices,
+        # which also preserves the error record on a first-page failure.
+        if pages > 1:
+            self.save(str(self.raw_path_for(label).relative_to(self.out)), {
+                "label": label, "product": product, "action": action, "region": region,
+                "aggregated": True, "pages": pages, "coverageComplete": complete,
+                "itemCount": len(merged), "data": _rebuild_nested(items_path, merged),
+            })
+        return merged
+
     # ----- collection flow ------------------------------------------------
     def collect(self) -> None:
         self._validate_registry()
         self._capture_cli_meta()
+        self._resolve_regions()
 
         for step in GLOBAL_STEPS:
-            self.run_aliyun(step["label"], step["product"], step["action"], step.get("params"))
+            self.run_step(step)
 
         if self.args.include_rd_members:
             for step in RD_MEMBER_STEPS:
-                self.run_aliyun(step["label"], step["product"], step["action"], step.get("params"))
+                self.run_step(step)
         self._expand_resource_directory()
 
         # per-user RAM detail (bounded). Only when we actually have data.
@@ -210,10 +326,11 @@ class Collector:
             self.commands.append({"note": "dynamic: per-user ListAccessKeys/ListPoliciesForUser "
                                           "(depends on ram/users result, bounded by --max-ram-users)"})
 
+        if not self.args.regions:
+            self._warn_no_regions()
         for region in self.args.regions:
             for step in REGIONAL_STEPS:
-                data = self.run_aliyun(step["label"] + f"/{region}", step["product"],
-                                       step["action"], step.get("params"), region=region)
+                data = self.run_step(step, region=region)
                 if (step["product"], step["action"]) == ("ecs", "DescribeSecurityGroups"):
                     if not self.args.dry_run:
                         self._expand_security_groups(region, data)
@@ -230,6 +347,27 @@ class Collector:
 
         self._finalize()
 
+    def _resolve_regions(self) -> None:
+        """With --all-regions, discover enabled regions via a read-only call."""
+        if not self.args.all_regions or self.args.regions:
+            return
+        if self.args.dry_run:
+            self.commands.append({"note": "dynamic: DescribeRegions to enumerate all regions (--all-regions)"})
+            return
+        data = self.run_aliyun("meta/regions", "ecs", "DescribeRegions")
+        regions = [r.get("RegionId") for r in (_dig(data, "Regions", "Region") or [])
+                   if isinstance(r, dict) and r.get("RegionId")]
+        self.args.regions = [r for r in regions if REGION_RE.match(r)]
+        self.commands.append({"note": f"--all-regions resolved {len(self.args.regions)} regions"})
+
+    def _warn_no_regions(self) -> None:
+        msg = ("no --regions given: ALL regional exposure checks (security groups, public IPs, "
+               "load balancers, RDS/Redis, KMS, Config rules) were SKIPPED. This evidence set does "
+               "NOT cover network exposure. Re-run with --regions or --all-regions.")
+        print(f"[WARNING] {msg}", file=sys.stderr)
+        self.coverage_gaps.append({"label": "regional/*", "reason": "no-regions", "detail": msg})
+        self.errors.append({"label": "coverage/regions", "error": msg})
+
     def _validate_registry(self) -> None:
         bad = [f"{s['product']} {s['action']}"
                for s in (GLOBAL_STEPS + RD_MEMBER_STEPS + REGIONAL_STEPS)
@@ -241,6 +379,12 @@ class Collector:
         if not self.args.include_ram_user_detail:
             return
         users = _dig(self._load_raw("ram/users"), "Users", "User") or []
+        if len(users) > self.args.max_ram_users:
+            self.coverage_gaps.append({
+                "label": "ram/users-detail", "reason": "ram-user-limit",
+                "detail": f"{len(users)} RAM users; per-user AK/policy detail fetched for first "
+                          f"{self.args.max_ram_users} only (raise --max-ram-users).",
+            })
         for user in users[: self.args.max_ram_users]:
             name = user.get("UserName") if isinstance(user, dict) else None
             if not name:
@@ -248,8 +392,17 @@ class Collector:
             self.run_aliyun(f"ram/access-keys/{name}", "ram", "ListAccessKeys", {"UserName": name})
             self.run_aliyun(f"ram/policies-for-user/{name}", "ram", "ListPoliciesForUser", {"UserName": name})
 
-    def _expand_security_groups(self, region: str, data: Any) -> None:
-        groups = _dig(data, "SecurityGroups", "SecurityGroup") or []
+    def _expand_security_groups(self, region: str, groups: Any) -> None:
+        # `groups` is the merged security-group list returned by the paginator.
+        if not isinstance(groups, list):
+            groups = []
+        if len(groups) > self.args.max_sg_attributes:
+            self.coverage_gaps.append({
+                "label": "ecs/sg-attribute", "region": region, "reason": "sg-attr-limit",
+                "detail": f"{len(groups)} security groups in {region}; rules expanded for first "
+                          f"{self.args.max_sg_attributes} only (raise --max-sg-attributes). "
+                          "An open 0.0.0.0/0 rule on an un-expanded SG would be MISSED.",
+            })
         for group in groups[: self.args.max_sg_attributes]:
             sg_id = group.get("SecurityGroupId") if isinstance(group, dict) else None
             if not sg_id:
@@ -326,6 +479,12 @@ class Collector:
         note["status"] = "collected"
         self.save("raw/oss/_plan.json", note)
         buckets = re.findall(r"oss://([^\s/]+)", listing or "")
+        if len(buckets) > self.args.max_oss_buckets:
+            self.coverage_gaps.append({
+                "label": "oss/buckets", "reason": "bucket-limit",
+                "detail": f"{len(buckets)} buckets found; only first {self.args.max_oss_buckets} "
+                          "inspected (raise --max-oss-buckets). A public bucket may be unexamined.",
+            })
         for bucket in buckets[: self.args.max_oss_buckets]:
             self._run_ossutil(f"oss/stat/{bucket}", ["stat", f"oss://{bucket}"])
             if self.args.include_oss_acl:
@@ -362,20 +521,28 @@ class Collector:
             "profile": self.args.profile,
             "cliVersion": self.cli_version,
             "dryRun": self.args.dry_run,
-            "coverageNote": "List calls fetch a single bounded page (PageSize<=100 / MaxResults<=100). "
-                            "Large estates may be truncated. Paginate, or cross-check with Cloud Config / "
-                            "Resource Center, and record any gaps as EVIDENCE-* findings.",
+            "coverageNote": "List calls are paginated (PageNumber/Marker/NextToken) up to --max-pages "
+                            f"(={self.args.max_pages}). Any list that hit that bound, or scopes skipped "
+                            "for lack of regions/permissions, is in coverageGaps below — treat those as "
+                            "EVIDENCE-* findings (NOT 'clean'). Cross-check large estates with Cloud "
+                            "Config / Resource Center.",
+            "coverageComplete": not self.coverage_gaps,
+            "coverageGaps": self.coverage_gaps,
             "commandCount": len(self.commands),
             "commands": self.commands,
         })
         self.save("errors.json", self.errors)
+        # Human-visible coverage flag at the top of README.txt.
+        gap_line = ("COVERAGE: COMPLETE (no truncation/skip detected).\n" if not self.coverage_gaps
+                    else f"COVERAGE: {len(self.coverage_gaps)} GAP(S) — see manifest.json coverageGaps; "
+                         "do NOT read missing data as 'no problem'.\n")
         readme = (
             "Alibaba Cloud read-only evidence collection.\n"
             "All calls are Describe/List/Get/Query/Head only. No resource was modified.\n"
             "SENSITIVE: raw/ may contain account UID, RAM names, IPs, resource IDs.\n"
             "Mask these before any external/public sharing.\n"
             "Block Public Access (OSS) is NOT collected by ossutil; verify via OSS API.\n"
-            "COVERAGE: list results are a single bounded page (<=100); verify completeness for large accounts.\n"
+            + gap_line
         )
         (self.out / "README.txt").write_text(readme, encoding="utf-8")
 
@@ -387,6 +554,51 @@ def _dig(data: Any, *keys: str) -> Any:
             return None
         cur = cur[key]
     return cur
+
+
+def _to_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value)
+    return None
+
+
+def _rebuild_nested(items_path: tuple[str, ...], merged: list[Any]) -> Any:
+    """Wrap a merged item list back into its original nested shape so existing
+    consumers (e.g. _dig(data, "SecurityGroups", "SecurityGroup")) keep working."""
+    node: Any = merged
+    for key in reversed(items_path):
+        node = {key: node}
+    return node
+
+
+def _next_page_params(data: dict[str, Any], params: dict[str, Any]) -> dict[str, Any] | None:
+    """Next-page params for the three Alibaba pagination styles, or None if the
+    list is exhausted. NextToken (ALB/NLB/Config/RM) > Marker/IsTruncated (RAM) >
+    PageNumber/PageSize/TotalCount (classic RPC)."""
+    token = data.get("NextToken")
+    if isinstance(token, str) and token:
+        nxt = dict(params)
+        nxt["NextToken"] = token
+        nxt.pop("PageNumber", None)
+        nxt.pop("Marker", None)
+        return nxt
+    if data.get("IsTruncated") and isinstance(data.get("Marker"), str) and data["Marker"]:
+        nxt = dict(params)
+        nxt["Marker"] = data["Marker"]
+        return nxt
+    total = _to_int(data.get("TotalCount"))
+    size = _to_int(data.get("PageSize")) or _to_int(params.get("PageSize"))
+    pnum = _to_int(data.get("PageNumber")) or _to_int(params.get("PageNumber")) or 1
+    if total is not None and size and pnum * size < total:
+        nxt = dict(params)
+        nxt["PageNumber"] = pnum + 1
+        nxt["PageSize"] = size
+        return nxt
+    return None
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -406,10 +618,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Best-effort OSS inventory via ossutil (read-only).")
     p.add_argument("--include-oss-acl", action="store_true",
                    help="Also fetch per-bucket policy (implies --include-oss).")
+    p.add_argument("--all-regions", action="store_true",
+                   help="Discover enabled regions via DescribeRegions when --regions is omitted.")
     p.add_argument("--max-ram-users", type=int, default=50)
     p.add_argument("--max-folders", type=int, default=100)
     p.add_argument("--max-sg-attributes", type=int, default=100)
     p.add_argument("--max-oss-buckets", type=int, default=100)
+    p.add_argument("--max-pages", type=int, default=20,
+                   help="Max pages to follow per list call (completeness vs. cost).")
+    p.add_argument("--max-retries", type=int, default=3,
+                   help="Retries for transient throttling/5xx (read-only, safe).")
     p.add_argument("--timeout", type=int, default=READ_TIMEOUT_SECONDS)
     args = p.parse_args(argv)
 
@@ -419,6 +637,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error(f"invalid region id: {region!r}")
     if args.include_oss_acl:
         args.include_oss = True
+    if args.max_pages < 1:
+        p.error("--max-pages must be >= 1")
+    if args.max_retries < 0:
+        p.error("--max-retries must be >= 0")
     return args
 
 

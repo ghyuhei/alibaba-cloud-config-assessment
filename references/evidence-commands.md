@@ -171,12 +171,21 @@ aliyun cms DescribeMetricList --Namespace acs_ecs_dashboard --MetricName CPUUtil
 
 ## ページング（網羅性）
 
-Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は `PageSize`/`MaxResults` を上限付近(<=100)に上げて取得するが、**1ページ分の上限スナップショット**である。
+Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は3方式のページング(`PageNumber`/`PageSize`+`TotalCount`、`Marker`+`IsTruncated`、`NextToken`)を**自動でたどり全件マージ**する。各ページは `raw/<label>.pNN.json` に、統合結果は `raw/<label>.json`(`coverageComplete` 付き)に保存する。
 
-- 100件を超えるリソース型(安全组、ECS、ディスク等)は**全件取得できていない可能性**がある。
-- 全件が必要なときは、`PageNumber` を増やす / `NextToken`・`Marker` をたどる、または **Cloud Config / Resource Center(资源中心)** の集約一覧と突き合わせる。
-- 取得が打ち切られた範囲は「評価済み」と扱わず、`EVIDENCE-*` finding にして網羅性を明示する。
-- 安全组ルール展開(`DescribeSecurityGroupAttribute`)は先頭ページの安全组 + `--max-sg-attributes` 件まで。
+- 既定で1リスト最大 `--max-pages`(=20)ページまで。これを超えた場合は `manifest.json` の `coverageGaps` に `page-limit` として記録され、`README.txt` の `COVERAGE:` 行が `GAP(S)` を示す。**打ち切りを「評価済み」と扱わない**。
+- 安全组ルール展開(`DescribeSecurityGroupAttribute`)は安全组 `--max-sg-attributes`(=100)件まで。超過時は `sg-attr-limit` gapを記録(未展開の安全组に `0.0.0.0/0` があれば見落とす)。
+- 巨大環境では `--max-pages` / `--max-sg-attributes` / `--max-oss-buckets` を上げる、または **Cloud Config / Resource Center(资源中心)** の集約一覧と突き合わせる。
+- `coverageGaps` が空でない限り、その範囲は `EVIDENCE-*` finding にして網羅性を明示する。手動で確認するなら以下:
+
+```bash
+# PageNumber 方式(ECS/VPC/SLB/RDS/Redis/KMS): TotalCount まで PageNumber を増やす
+aliyun ecs DescribeInstances --RegionId <r> --PageSize 100 --PageNumber 2
+# NextToken 方式(ALB/NLB/Config/ResourceManager): 応答の NextToken を渡す
+aliyun alb ListLoadBalancers --RegionId <r> --MaxResults 100 --NextToken <token>
+# Marker 方式(RAM/IMS): IsTruncated=true の間 Marker を渡す
+aliyun ram ListUsers --Marker <marker>
+```
 
 ## 失敗時の扱い
 

@@ -206,11 +206,87 @@ def test_collector() -> None:
     check("dry-run: no errors recorded", errs == [])
 
 
+def _fake_collector(tmp: str, pages: list, extra_args: list[str] | None = None):
+    args = ce.parse_args(["--out", tmp, "--regions", "cn-hangzhou", *(extra_args or [])])
+    col = ce.Collector(args)
+    seq = iter(pages)
+    calls: list = []
+
+    def fake_run(label, product, action, params=None, region=None):  # noqa: ANN001
+        calls.append((label, dict(params or {})))
+        try:
+            return next(seq)
+        except StopIteration:
+            return None
+
+    col.run_aliyun = fake_run  # type: ignore[method-assign]
+    return col, calls
+
+
+def test_pagination() -> None:
+    check("to_int: str", ce._to_int("5") == 5 and ce._to_int("-3") == -3)
+    check("to_int: non-numeric/bool -> None", ce._to_int(True) is None and ce._to_int("x") is None)
+    check("rebuild_nested two-level", ce._rebuild_nested(("A", "B"), [1, 2]) == {"A": {"B": [1, 2]}})
+    check("rebuild_nested one-level", ce._rebuild_nested(("X",), [1]) == {"X": [1]})
+
+    nt = ce._next_page_params({"NextToken": "t1"}, {"MaxResults": 100, "PageNumber": 2})
+    check("next: NextToken wins + drops PageNumber", nt == {"MaxResults": 100, "NextToken": "t1"})
+    mk = ce._next_page_params({"IsTruncated": True, "Marker": "m1"}, {})
+    check("next: Marker/IsTruncated", mk == {"Marker": "m1"})
+    pn = ce._next_page_params({"TotalCount": 250, "PageNumber": 1, "PageSize": 100}, {"PageSize": 100})
+    check("next: PageNumber advances", pn == {"PageSize": 100, "PageNumber": 2})
+    check("next: exhausted -> None",
+          ce._next_page_params({"TotalCount": 250, "PageNumber": 3, "PageSize": 100}, {}) is None)
+    check("next: no pagination markers -> None", ce._next_page_params({"Items": []}, {}) is None)
+
+    # End-to-end PageNumber style: 250 items across 3 pages, all merged, no gap.
+    tmp = tempfile.mkdtemp(prefix="ali-page-")
+    pages = [
+        {"Instances": {"Instance": [{"i": 1}] * 100}, "TotalCount": 250, "PageNumber": 1, "PageSize": 100},
+        {"Instances": {"Instance": [{"i": 2}] * 100}, "TotalCount": 250, "PageNumber": 2, "PageSize": 100},
+        {"Instances": {"Instance": [{"i": 3}] * 50}, "TotalCount": 250, "PageNumber": 3, "PageSize": 100},
+    ]
+    col, calls = _fake_collector(tmp, pages)
+    merged = col._collect_list("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances",
+                               {"PageSize": 100}, ("Instances", "Instance"))
+    check("paginate PageNumber: all 250 merged", len(merged) == 250)
+    check("paginate PageNumber: 3 calls", len(calls) == 3)
+    check("paginate PageNumber: no coverage gap", col.coverage_gaps == [])
+    agg = json.loads((pathlib.Path(tmp) / "raw/ecs/instances/cn-hangzhou.json").read_text())
+    check("paginate: aggregate complete", agg.get("coverageComplete") is True and agg.get("itemCount") == 250)
+
+    # NextToken style
+    col2, _ = _fake_collector(tempfile.mkdtemp(prefix="ali-page2-"),
+                              [{"LoadBalancers": [1, 2], "NextToken": "t1"},
+                               {"LoadBalancers": [3, 4], "NextToken": "t2"},
+                               {"LoadBalancers": [5]}])
+    m2 = col2._collect_list("alb/lb/cn-hangzhou", "alb", "ListLoadBalancers", {"MaxResults": 100}, ("LoadBalancers",))
+    check("paginate NextToken: 5 merged, no gap", len(m2) == 5 and col2.coverage_gaps == [])
+
+    # Marker/IsTruncated style
+    col3, _ = _fake_collector(tempfile.mkdtemp(prefix="ali-page3-"),
+                              [{"Users": {"User": [{"n": "a"}]}, "IsTruncated": True, "Marker": "m1"},
+                               {"Users": {"User": [{"n": "b"}]}, "IsTruncated": False}])
+    m3 = col3._collect_list("ram/users", "ram", "ListUsers", None, ("Users", "User"))
+    check("paginate Marker: 2 merged, no gap", len(m3) == 2 and col3.coverage_gaps == [])
+
+    # --max-pages truncation -> coverage gap (false-negative guard)
+    col4, calls4 = _fake_collector(tempfile.mkdtemp(prefix="ali-page4-"),
+                                   [{"X": [1], "NextToken": "a"}, {"X": [2], "NextToken": "b"},
+                                    {"X": [3], "NextToken": "c"}], extra_args=["--max-pages", "2"])
+    m4 = col4._collect_list("p", "x", "ListX", None, ("X",))
+    check("paginate max-pages: stops at limit", len(calls4) == 2 and len(m4) == 2)
+    check("paginate max-pages: records page-limit gap",
+          any(g.get("reason") == "page-limit" for g in col4.coverage_gaps))
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
     print("== mask parity (python ⇆ in-browser) ==")
     test_mask_parity()
+    print("== pagination ==")
+    test_pagination()
     print("== collect_evidence ==")
     test_collector()
     print()

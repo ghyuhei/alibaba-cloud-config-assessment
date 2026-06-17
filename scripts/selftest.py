@@ -481,6 +481,23 @@ def test_multi_account() -> None:
     check("guard: read-only check still rejects AssumeRole", not ce.is_read_only_action("AssumeRole"))
     check("guard: write action still blocked", not ce.is_allowed_action("DeleteInstance"))
 
+    # ----- D) Control Policy attachments cover every folder AND account -----
+    tmp3 = tempfile.mkdtemp(prefix="ali-cp-")
+    col3 = ce.Collector(ce.parse_args(["--out", tmp3, "--regions", "cn-hangzhou", "--include-rd-members"]))
+    col3.save("raw/resourcedirectory/accounts.json",
+              {"data": {"Accounts": {"Account": [{"AccountId": "2001"}, {"AccountId": "2002"}]}}})
+    col3._cp_targets = ["r-root", "fd-1"]
+    seen_targets: list = []
+
+    def fake3(label, product, action, params=None, region=None, sensitive=False):
+        if action == "ListControlPolicyAttachmentsForTarget":
+            seen_targets.append(params.get("TargetId"))
+        return {}
+
+    col3.run_aliyun = fake3  # type: ignore[method-assign]
+    col3._expand_control_policy_attachments()
+    check("cp-attach: covers folders + accounts", set(seen_targets) == {"r-root", "fd-1", "2001", "2002"})
+
 
 def main() -> int:
     print("== render_report ==")

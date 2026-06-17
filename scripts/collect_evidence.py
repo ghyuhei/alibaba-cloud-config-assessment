@@ -123,9 +123,16 @@ ACCOUNT_GLOBAL_STEPS: list[dict[str, Any]] = [
 
 ORG_GLOBAL_STEPS: list[dict[str, Any]] = [
     {"label": "resourcedirectory/get", "product": "resourcemanager", "action": "GetResourceDirectory"},
+    {"label": "resourcedirectory/control-policy-enablement", "product": "resourcemanager",
+     "action": "GetControlPolicyEnablementStatus"},
     {"label": "resourcedirectory/control-policies-custom", "product": "resourcemanager",
      "action": "ListControlPolicies", "params": {"PolicyType": "Custom"},
      "items": ("ControlPolicies", "ControlPolicy")},
+    {"label": "resourcedirectory/control-policies-system", "product": "resourcemanager",
+     "action": "ListControlPolicies", "params": {"PolicyType": "System"},
+     "items": ("ControlPolicies", "ControlPolicy")},
+    {"label": "resourcedirectory/delegated-admins", "product": "resourcemanager",
+     "action": "ListDelegatedAdministrators", "items": ("Accounts", "Account")},
 ]
 
 # Back-compat alias: the full set of global read steps (validator/tests use this).
@@ -189,6 +196,9 @@ class Collector:
         self.advisories: list[str] = []
         # Per-member-account collection outcome (multi-account / Resource Directory).
         self.accounts: list[dict[str, Any]] = []
+        # RD targets (root + folders) discovered during recursion, for Control
+        # Policy attachment evidence (where guardrails actually apply).
+        self._cp_targets: list[str] = []
         self.cli_version: str | None = None
         # Multi-account scope: when set, evidence is written under raw/<scope>/ and
         # calls use assumed-role temp creds (env) instead of the management profile.
@@ -382,6 +392,7 @@ class Collector:
             for step in RD_MEMBER_STEPS:
                 self.run_step(step)
         self._expand_resource_directory()
+        self._expand_control_policy_attachments()
 
         # Posture of the account we are authenticated as (management/delegated).
         self._collect_account_scope(is_management=True)
@@ -641,6 +652,7 @@ class Collector:
             if parent in seen or not is_safe_identifier(parent):
                 continue
             seen.add(parent)
+            self._cp_targets.append(parent)  # root + every folder = a Control Policy target
             count += 1
             data = self.run_aliyun(f"resourcedirectory/folders/{parent}", "resourcemanager",
                                    "ListFoldersForParent", {"ParentFolderId": parent})
@@ -648,6 +660,32 @@ class Collector:
                 fid = fd.get("FolderId") if isinstance(fd, dict) else None
                 if fid:
                     queue.append(fid)
+
+    def _expand_control_policy_attachments(self) -> None:
+        """For every folder and account, list which Control Policies are attached
+        — the evidence needed to judge whether members are actually guarded
+        (Control Policy is inherited down the folder tree)."""
+        if not (self.args.include_rd_members or self.args.rd_assess_members):
+            return
+        if self.args.dry_run:
+            self.commands.append({"note": "dynamic: ListControlPolicyAttachmentsForTarget per folder/account "
+                                          f"(bounded by --max-cp-targets={self.args.max_cp_targets})"})
+            return
+        accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+        account_ids = [str(a.get("AccountId")) for a in accounts
+                       if isinstance(a, dict) and a.get("AccountId")]
+        targets = list(dict.fromkeys(self._cp_targets + account_ids))  # de-dup, keep order
+        if len(targets) > self.args.max_cp_targets:
+            self.coverage_gaps.append({
+                "label": "control-policy/attachments", "reason": "cp-target-limit",
+                "detail": f"{len(targets)} folders/accounts; attachments fetched for first "
+                          f"{self.args.max_cp_targets} (raise --max-cp-targets).",
+            })
+        for target in targets[: self.args.max_cp_targets]:
+            if not is_safe_identifier(target):
+                continue
+            self.run_aliyun(f"control-policy/attachments/{target}", "resourcemanager",
+                            "ListControlPolicyAttachmentsForTarget", {"TargetId": target})
 
     def _load_raw(self, label: str) -> Any:
         path = self.raw_path_for(label)
@@ -855,6 +893,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Max member accounts to assess with --rd-assess-members.")
     p.add_argument("--max-ram-users", type=int, default=50)
     p.add_argument("--max-folders", type=int, default=100)
+    p.add_argument("--max-cp-targets", type=int, default=200,
+                   help="Max folders/accounts to fetch Control Policy attachments for.")
     p.add_argument("--max-sg-attributes", type=int, default=100)
     p.add_argument("--max-oss-buckets", type=int, default=100)
     p.add_argument("--max-pages", type=int, default=20,
@@ -882,6 +922,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--max-retries must be >= 0")
     if args.max_rd_accounts < 1:
         p.error("--max-rd-accounts must be >= 1")
+    if args.max_cp_targets < 1:
+        p.error("--max-cp-targets must be >= 1")
     return args
 
 

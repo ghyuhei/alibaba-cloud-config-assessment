@@ -51,20 +51,23 @@ aliyun ram GetAccountSummary                     # 要確認(アカウント全�
 
 ```bash
 aliyun resourcemanager GetResourceDirectory                       # 確認済: RD有無/管理アカウント
+aliyun resourcemanager GetControlPolicyEnablementStatus           # 確認済(コレクタが収集): CP機能の有効/無効
 aliyun resourcemanager ListAccounts                               # 確認済: 全メンバー
 aliyun resourcemanager ListFoldersForParent --ParentFolderId <r-id>  # 確認済: folder階層(rootから再帰)
 aliyun resourcemanager GetFolder --FolderId <fd-id>               # 確認済
-aliyun resourcemanager ListControlPolicies --PolicyType Custom    # 確認済(System/Custom)
-aliyun resourcemanager GetControlPolicy --PolicyId <cp-id>        # 要確認
-aliyun resourcemanager ListControlPolicyAttachmentsForTarget --TargetId <id>  # 要確認
-# 委任管理一覧(ListDelegatedAdministrators 相当) → 要API Explorer確認
+aliyun resourcemanager ListControlPolicies --PolicyType System    # 確認済(コレクタが System/Custom 両方収集)
+aliyun resourcemanager ListControlPolicies --PolicyType Custom    # 確認済
+aliyun resourcemanager GetControlPolicy --PolicyId <cp-id>        # 確認済: ポリシー文書(本文)
+aliyun resourcemanager ListControlPolicyAttachmentsForTarget --TargetId <id>  # 確認済(コレクタが folder/account ごとに収集): どこに付いているか
+aliyun resourcemanager ListDelegatedAdministrators                # 確認済(コレクタが収集): 委任管理アカウント
+aliyun resourcemanager ListDelegatedServicesForAccount --AccountId <id>  # 要確認: アカウント別の委任サービス
 ```
 
 読み解き:
 
 - **Control Policyは権限を付与しない**(上限=境界)。`Allow` だけを見て権限ありと判断しない。
-- folder付与のControl Policyは配下に継承される。継承込みで有効上限を評価する。
-- 管理アカウントにはControl Policyが効かない前提で抜け道を見る。
+- folder付与のControl Policyは配下に継承される。`ListControlPolicyAttachmentsForTarget`(コレクタが root/folder/各アカウントで収集)で**実際にどこに付いているか**を確認し、継承込みで有効上限を評価する。**機能が無効(`GetControlPolicyEnablementStatus`)なら、いくらポリシーがあってもガードレールは効いていない。**
+- 管理アカウントにはControl Policyが効かない前提で抜け道を見る。委任管理(`ListDelegatedAdministrators`)が監査/セキュリティアカウントに寄っているか、管理アカウント依存になっていないかを見る。
 
 ## 3. ネットワーク露出（regionごと, product `ecs`/`vpc`/`slb`/`alb`/`nlb`/`eipanycast`）
 

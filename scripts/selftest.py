@@ -194,9 +194,28 @@ def test_collector() -> None:
     check_raises("ossutil rejects non-readonly subcommand", ValueError,
                  lambda: col._run_ossutil("t", ["rm", "oss://x"]))
 
+    # Hardening: unsafe dynamically-derived identifiers must be rejected.
+    check("safe-id: normal ids/names accepted",
+          ce.is_safe_identifier("sg-abc123") and ce.is_safe_identifier("alice@corp.onaliyun.com"))
+    check("safe-id: flag-like / junk rejected",
+          not ce.is_safe_identifier("-rf") and not ce.is_safe_identifier("a b") and not ce.is_safe_identifier(""))
+
+    # Partition/region mismatch advisory.
+    col_cn = ce.Collector(ce.parse_args(["--dry-run", "--partition", "international",
+                                         "--regions", "cn-hangzhou", "--out", tempfile.mkdtemp()]))
+    col_cn._check_partition_regions()
+    check("partition: cn region under international -> advisory", any("cn-hangzhou" in a for a in col_cn.advisories))
+    col_hk = ce.Collector(ce.parse_args(["--dry-run", "--partition", "international",
+                                         "--regions", "cn-hongkong", "--out", tempfile.mkdtemp()]))
+    col_hk._check_partition_regions()
+    check("partition: cn-hongkong international -> no advisory", col_hk.advisories == [])
+
     col.collect()  # dry-run: must not touch the network
     manifest = json.loads((pathlib.Path(tmp) / "manifest.json").read_text())
     check("dry-run: manifest dryRun=True", manifest.get("dryRun") is True)
+    check("manifest: toolVersion present", manifest.get("toolVersion") == ce.__version__)
+    check("manifest: advisories/coverageGaps keys present",
+          "advisories" in manifest and "coverageGaps" in manifest)
     check("dry-run: commandCount > 0", manifest.get("commandCount", 0) > 0)
     cmds = [c for c in manifest["commands"] if "cmd" in c]
     check("dry-run: no command marked ok", all(c.get("ok") in (None, False) for c in cmds))

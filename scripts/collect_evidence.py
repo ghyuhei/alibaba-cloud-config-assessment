@@ -36,9 +36,15 @@ import sys
 import time
 from typing import Any
 
+__version__ = "1.1.0"
+
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 READ_TIMEOUT_SECONDS = 90
 REGION_RE = re.compile(r"^[a-z]{2,}-[a-z0-9-]+$")
+# Conservative shape for dynamically-derived resource IDs / RAM logon names that
+# we interpolate into subsequent calls. Must start alphanumeric (so a value can
+# never be mistaken for a CLI flag) and stay within a sane charset/length.
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,128}$")
 # Transient server-side conditions worth retrying with backoff (read-only, so
 # retries are always safe). Matched case-insensitively against stderr.
 RETRYABLE_RE = re.compile(
@@ -52,6 +58,11 @@ OSSUTIL_READONLY = {"ls", "stat", "bucket-policy"}
 
 def is_read_only_action(action: str) -> bool:
     return action.startswith(READ_ONLY_PREFIXES)
+
+
+def is_safe_identifier(value: Any) -> bool:
+    """True if a dynamically-derived id/name is safe to interpolate into a call."""
+    return isinstance(value, str) and bool(SAFE_ID_RE.match(value))
 
 
 def safe_path_part(part: str) -> str:
@@ -136,6 +147,9 @@ class Collector:
         # (truncated list, skipped scope) is recorded so the assessment can raise
         # an EVIDENCE-* finding instead of silently reporting "clean".
         self.coverage_gaps: list[dict[str, Any]] = []
+        # Non-fatal advisories (wrong partition, root principal, …) that the
+        # assessor should see but that don't block collection.
+        self.advisories: list[str] = []
         self.cli_version: str | None = None
         self.out.mkdir(parents=True, exist_ok=True)
         self.raw.mkdir(parents=True, exist_ok=True)
@@ -310,6 +324,7 @@ class Collector:
         self._validate_registry()
         self._capture_cli_meta()
         self._resolve_regions()
+        self._check_partition_regions()
 
         for step in GLOBAL_STEPS:
             self.run_step(step)
@@ -360,6 +375,21 @@ class Collector:
         self.args.regions = [r for r in regions if REGION_RE.match(r)]
         self.commands.append({"note": f"--all-regions resolved {len(self.args.regions)} regions"})
 
+    def _check_partition_regions(self) -> None:
+        """Soft advisory: cn-* regions belong to the China site, others to the
+        international site (cn-hongkong is on the international site). A mismatch
+        usually means a wrong --partition/profile and yields empty results that
+        must not be read as 'clean'."""
+        for region in self.args.regions:
+            china_site = region.startswith("cn-") and region != "cn-hongkong"
+            if self.args.partition == "china" and not china_site:
+                self.advisories.append(
+                    f"region {region} belongs to the international site but --partition=china")
+            elif self.args.partition == "international" and china_site:
+                self.advisories.append(
+                    f"region {region} is a China-mainland region but --partition=international "
+                    "(China and international are separate accounts/sites)")
+
     def _warn_no_regions(self) -> None:
         msg = ("no --regions given: ALL regional exposure checks (security groups, public IPs, "
                "load balancers, RDS/Redis, KMS, Config rules) were SKIPPED. This evidence set does "
@@ -389,6 +419,9 @@ class Collector:
             name = user.get("UserName") if isinstance(user, dict) else None
             if not name:
                 continue
+            if not is_safe_identifier(name):
+                self.errors.append({"label": "ram/users-detail", "error": f"skipped unsafe UserName: {name!r}"})
+                continue
             self.run_aliyun(f"ram/access-keys/{name}", "ram", "ListAccessKeys", {"UserName": name})
             self.run_aliyun(f"ram/policies-for-user/{name}", "ram", "ListPoliciesForUser", {"UserName": name})
 
@@ -406,6 +439,9 @@ class Collector:
         for group in groups[: self.args.max_sg_attributes]:
             sg_id = group.get("SecurityGroupId") if isinstance(group, dict) else None
             if not sg_id:
+                continue
+            if not is_safe_identifier(sg_id):
+                self.errors.append({"label": "ecs/sg-attribute", "error": f"skipped unsafe SecurityGroupId: {sg_id!r}"})
                 continue
             self.run_aliyun(f"ecs/sg-attribute/{region}/{sg_id}", "ecs",
                             "DescribeSecurityGroupAttribute",
@@ -440,7 +476,7 @@ class Collector:
         count = 0
         while queue and count < self.args.max_folders:
             parent = queue.pop(0)
-            if parent in seen:
+            if parent in seen or not is_safe_identifier(parent):
                 continue
             seen.add(parent)
             count += 1
@@ -514,13 +550,25 @@ class Collector:
 
     # ----- finalize -------------------------------------------------------
     def _finalize(self) -> None:
+        # Self-describe which account was actually assessed (prevents the
+        # "assessed the wrong account" mistake) and flag a root principal.
+        identity = self._load_raw("identity/caller-identity")
+        account_id = identity.get("AccountId") if isinstance(identity, dict) else None
+        arn = identity.get("Arn") if isinstance(identity, dict) else None
+        if isinstance(arn, str) and re.search(r":root\b|:root$", arn):
+            self.advisories.append(
+                "caller principal appears to be ROOT (主账号). Use a read-only RAM user/role or STS, not root.")
         self.save("manifest.json", {
             "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "toolVersion": __version__,
             "partition": self.args.partition,
             "regions": self.args.regions,
             "profile": self.args.profile,
+            "assessedAccountId": account_id,
+            "assessedArn": arn,
             "cliVersion": self.cli_version,
             "dryRun": self.args.dry_run,
+            "advisories": self.advisories,
             "coverageNote": "List calls are paginated (PageNumber/Marker/NextToken) up to --max-pages "
                             f"(={self.args.max_pages}). Any list that hit that bound, or scopes skipped "
                             "for lack of regions/permissions, is in coverageGaps below — treat those as "
@@ -603,6 +651,7 @@ def _next_page_params(data: dict[str, Any], params: dict[str, Any]) -> dict[str,
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Read-only Alibaba Cloud evidence collector.")
+    p.add_argument("--version", action="version", version=f"collect_evidence.py {__version__}")
     p.add_argument("--profile", help="aliyun CLI profile (read-only RAM principal).")
     p.add_argument("--partition", choices=["china", "international"], default="international")
     p.add_argument("--regions", default="",
@@ -649,6 +698,11 @@ def main(argv: list[str] | None = None) -> int:
     collector = Collector(args)
     collector.collect()
     where = collector.out
+    for advisory in collector.advisories:
+        print(f"[advisory] {advisory}", file=sys.stderr)
+    if collector.coverage_gaps:
+        print(f"[coverage] {len(collector.coverage_gaps)} gap(s) recorded — see manifest.json "
+              "coverageGaps; do NOT read missing data as 'no problem'.", file=sys.stderr)
     if args.dry_run:
         print(f"[dry-run] read-only command plan written to {where}")
     else:

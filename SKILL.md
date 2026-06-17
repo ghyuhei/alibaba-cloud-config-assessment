@@ -99,7 +99,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
 ```
 
 `collect_evidence.py` は読み取り専用verb(`Describe*`/`List*`/`Get*`/`Query*`/`Head*`)以外を拒否する。リスト系は3方式(PageNumber/Marker/NextToken)を自動でページングし全件マージする。大規模環境では `--include-rd-members` / `--include-oss-acl` / `--max-pages` / `--max-*` を、region未指定で全regionを見るなら `--all-regions` を使う。
-**収集後は必ず `manifest.json` の `coverageGaps` と `README.txt` の `COVERAGE:` 行を見る。** page-limit / sg-attr-limit / no-regions / 権限不足などの未取得範囲は「問題なし」と読み替えず、`EVIDENCE-*` finding にする(外部公開・rootアカウント・監査に関わるならMedium以上)。
+**収集後は必ず `manifest.json` の `coverageGaps`・`advisories`・`assessedAccountId`/`assessedArn` と `README.txt` の `COVERAGE:` 行を見る。** page-limit / sg-attr-limit / no-regions / 権限不足などの未取得範囲は「問題なし」と読み替えず、`EVIDENCE-*` finding にする(外部公開・rootアカウント・監査に関わるならMedium以上)。`advisories` は root主账号での実行や partition/region不一致を警告する。`assessedAccountId` で**意図したアカウントを評価したか**必ず確認する(別アカウントを評価していないか)。
 `render_report.py` は `findings.json` を入力に、外部依存ゼロの対話型HTMLを生成する(標準ライブラリのみ)。
 
 ## 参照ファイル

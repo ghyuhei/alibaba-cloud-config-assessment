@@ -33,6 +33,7 @@ import re
 import sys
 from typing import Any
 
+__version__ = "1.1.0"
 SCHEMA_VERSION = "1.0"
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
 _SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}
@@ -225,6 +226,7 @@ def build_html(data: dict[str, Any], mask_default: bool) -> str:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Render findings.json into an interactive HTML report.")
+    p.add_argument("--version", action="version", version=f"render_report.py {__version__}")
     p.add_argument("findings", help="Path to findings.json")
     p.add_argument("-o", "--output", help="Output HTML path (default: alongside input).")
     p.add_argument("--mask", action="store_true",

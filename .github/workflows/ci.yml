@@ -1,0 +1,27 @@
+name: selftest
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Byte-compile scripts
+        run: python3 -m py_compile scripts/*.py
+      - name: Run offline self-test
+        run: python3 scripts/selftest.py
+      - name: Render example report (smoke test)
+        run: |
+          python3 scripts/render_report.py examples/findings.example.json -o /tmp/report.html
+          test -s /tmp/report.html
+          grep -q "Content-Security-Policy" /tmp/report.html
+      - name: Verify report loads no external resources
+        run: |
+          ! grep -Eiq '<script[^>]+src=|<link |@import|XMLHttpRequest|fetch\(' /tmp/report.html

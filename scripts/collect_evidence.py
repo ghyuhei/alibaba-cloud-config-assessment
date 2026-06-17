@@ -4,22 +4,35 @@
 The script shells out to the Alibaba Cloud CLI (``aliyun``) and, optionally,
 ``ossutil`` for OSS, and writes JSON evidence files. It NEVER calls anything
 outside read-only API actions (``Describe*`` / ``List*`` / ``Get*`` /
-``Query*`` / ``Head*``). The read-only allow-list is enforced both for the
-static collection registry (validated at startup, even in --dry-run) and for
-every individual call.
+``Query*`` / ``Head*``), with one non-mutating exception used only for
+cross-account collection: ``AssumeRole`` (authentication, not a resource
+change). The allow-list is enforced for the static registry (validated at
+startup, even in --dry-run) and for every individual call.
 
 It does not modify any cloud resource, does not pass credentials on the command
-line (it relies on an ``aliyun`` CLI profile), and never echoes AccessKey
-material it might read.
+line (it relies on an ``aliyun`` CLI profile, or assumed-role temp credentials
+injected via the environment), and never writes AccessKey/STS material to disk
+(the AssumeRole response is redacted from the saved record).
+
+Multi-account (Resource Directory): with ``--rd-assess-members`` the collector
+enumerates every member account, AssumeRoles into a read-only role in each, and
+collects its posture under ``raw/accounts/<uid>/``. The assumed identity is
+verified per account so data is never misattributed; any account that cannot be
+assessed becomes a coverage gap, never a silent "clean".
 
 Usage:
     # show the read-only command plan without touching the network
     python3 collect_evidence.py --profile ro --partition international \
         --regions ap-southeast-1,cn-hangzhou --out ./evidence --dry-run
 
-    # collect after approval
+    # single account
     python3 collect_evidence.py --profile ro --partition international \
         --regions ap-southeast-1,cn-hangzhou --out ./evidence
+
+    # whole Resource Directory (management/delegated creds)
+    python3 collect_evidence.py --profile mgmt-ro --partition international \
+        --all-regions --rd-assess-members --assume-role-name ReadOnlyAuditRole \
+        --out ./evidence
 """
 
 from __future__ import annotations
@@ -36,9 +49,16 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
+# Authentication actions that are NOT resource mutations. AssumeRole only mints a
+# temporary session; every call made with that session is still gated by the
+# read-only prefix check, so cross-account collection cannot modify anything.
+AUTH_ACTIONS = frozenset({"AssumeRole"})
+# Default cross-account role auto-created for accounts CREATED inside a Resource
+# Directory (invited accounts usually need a custom read-only role: --assume-role-name).
+DEFAULT_RD_ROLE = "ResourceDirectoryAccountAccessRole"
 READ_TIMEOUT_SECONDS = 90
 REGION_RE = re.compile(r"^[a-z]{2,}-[a-z0-9-]+$")
 # Conservative shape for dynamically-derived resource IDs / RAM logon names that
@@ -60,6 +80,12 @@ def is_read_only_action(action: str) -> bool:
     return action.startswith(READ_ONLY_PREFIXES)
 
 
+def is_allowed_action(action: str) -> bool:
+    """Read-only actions plus the non-mutating auth action(s) we need for
+    cross-account collection (AssumeRole)."""
+    return is_read_only_action(action) or action in AUTH_ACTIONS
+
+
 def is_safe_identifier(value: Any) -> bool:
     """True if a dynamically-derived id/name is safe to interpolate into a call."""
     return isinstance(value, str) and bool(SAFE_ID_RE.match(value))
@@ -79,7 +105,12 @@ def safe_path_part(part: str) -> str:
 # Each list step carries an ``items`` path = where the array lives in the JSON
 # response, so the paginator can merge every page and report coverage. Steps
 # without ``items`` are single-shot reads (GetCallerIdentity, GetPasswordPolicy…).
-GLOBAL_STEPS: list[dict[str, Any]] = [
+#
+# ACCOUNT_GLOBAL_STEPS are per-account (identity + RAM): they run for the
+# management account AND, with --rd-assess-members, inside every member account
+# (via AssumeRole). ORG_GLOBAL_STEPS are Resource-Directory-wide and run ONCE,
+# only against the management/delegated account.
+ACCOUNT_GLOBAL_STEPS: list[dict[str, Any]] = [
     {"label": "identity/caller-identity", "product": "sts", "action": "GetCallerIdentity"},
     {"label": "ram/users", "product": "ram", "action": "ListUsers", "items": ("Users", "User")},
     {"label": "ram/groups", "product": "ram", "action": "ListGroups", "items": ("Groups", "Group")},
@@ -88,11 +119,17 @@ GLOBAL_STEPS: list[dict[str, Any]] = [
      "params": {"PolicyType": "System"}, "items": ("Policies", "Policy")},
     {"label": "ram/policies-custom", "product": "ram", "action": "ListPolicies",
      "params": {"PolicyType": "Custom"}, "items": ("Policies", "Policy")},
+]
+
+ORG_GLOBAL_STEPS: list[dict[str, Any]] = [
     {"label": "resourcedirectory/get", "product": "resourcemanager", "action": "GetResourceDirectory"},
     {"label": "resourcedirectory/control-policies-custom", "product": "resourcemanager",
      "action": "ListControlPolicies", "params": {"PolicyType": "Custom"},
      "items": ("ControlPolicies", "ControlPolicy")},
 ]
+
+# Back-compat alias: the full set of global read steps (validator/tests use this).
+GLOBAL_STEPS: list[dict[str, Any]] = ACCOUNT_GLOBAL_STEPS + ORG_GLOBAL_STEPS
 
 # Steps that need the resource directory to be enabled (added only if RD present
 # and --include-rd-members is set).
@@ -150,7 +187,13 @@ class Collector:
         # Non-fatal advisories (wrong partition, root principal, …) that the
         # assessor should see but that don't block collection.
         self.advisories: list[str] = []
+        # Per-member-account collection outcome (multi-account / Resource Directory).
+        self.accounts: list[dict[str, Any]] = []
         self.cli_version: str | None = None
+        # Multi-account scope: when set, evidence is written under raw/<scope>/ and
+        # calls use assumed-role temp creds (env) instead of the management profile.
+        self._scope = ""
+        self._cred_env: dict[str, str] | None = None
         self.out.mkdir(parents=True, exist_ok=True)
         self.raw.mkdir(parents=True, exist_ok=True)
 
@@ -166,13 +209,15 @@ class Collector:
         )
 
     def raw_path_for(self, label: str) -> pathlib.Path:
-        parts = [safe_path_part(p) for p in label.split("/") if p] or ["command"]
+        scope = f"{self._scope}/" if self._scope else ""
+        parts = [safe_path_part(p) for p in (scope + label).split("/") if p] or ["command"]
         return self.raw.joinpath(*parts[:-1], f"{parts[-1]}.json")
 
     # ----- command execution ---------------------------------------------
     def run_aliyun(self, label: str, product: str, action: str,
-                   params: dict[str, Any] | None = None, region: str | None = None) -> Any:
-        if not is_read_only_action(action):
+                   params: dict[str, Any] | None = None, region: str | None = None,
+                   sensitive: bool = False) -> Any:
+        if not is_allowed_action(action):
             raise ValueError(f"refusing non-read-only action: {product} {action}")
         params = dict(params or {})
         if region:
@@ -181,7 +226,12 @@ class Collector:
         cmd = ["aliyun", product, action]
         for key, value in params.items():
             cmd += [f"--{key}", str(value)]
-        if self.args.profile:
+        # Assumed-role temp creds go through the environment, never the command
+        # line; with a profile we pass --profile. (cmd is logged; env is not.)
+        env = os.environ.copy()
+        if self._cred_env:
+            env.update(self._cred_env)
+        elif self.args.profile:
             cmd += ["--profile", self.args.profile]
 
         record: dict[str, Any] = {
@@ -196,7 +246,6 @@ class Collector:
             self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
             return None
 
-        env = os.environ.copy()
         proc = None
         attempts = 0
         for attempt in range(self.args.max_retries + 1):
@@ -235,8 +284,9 @@ class Collector:
             try:
                 data = json.loads(proc.stdout)
             except json.JSONDecodeError:
-                data = {"rawStdout": proc.stdout[:20000]}
-        record["data"] = data
+                data = {} if sensitive else {"rawStdout": proc.stdout[:20000]}
+        # Never persist credential material (AssumeRole returns a temp secret/token).
+        record["data"] = "<redacted: credential material>" if sensitive else data
 
         self.commands.append({"label": label, "cmd": cmd, "region": region,
                               "returncode": proc.returncode, "ok": record["ok"]})
@@ -325,22 +375,36 @@ class Collector:
         self._resolve_regions()
         self._check_partition_regions()
 
-        for step in GLOBAL_STEPS:
+        # Resource-Directory-wide structure (management/delegated account only).
+        for step in ORG_GLOBAL_STEPS:
             self.run_step(step)
-
-        if self.args.include_rd_members:
+        if self.args.include_rd_members or self.args.rd_assess_members:
             for step in RD_MEMBER_STEPS:
                 self.run_step(step)
         self._expand_resource_directory()
 
-        # per-user RAM detail (bounded). Only when we actually have data.
+        # Posture of the account we are authenticated as (management/delegated).
+        self._collect_account_scope(is_management=True)
+
+        # Posture of every member account via AssumeRole (multi-account).
+        if self.args.rd_assess_members:
+            self._collect_members()
+
+        self._finalize()
+
+    def _collect_account_scope(self, is_management: bool) -> None:
+        """Collect identity + RAM + regional posture for the CURRENT scope
+        (management account, or a member account when self._cred_env is set)."""
+        for step in ACCOUNT_GLOBAL_STEPS:
+            self.run_step(step)
+
         if not self.args.dry_run:
             self._expand_ram_users()
-        elif self.args.include_ram_user_detail:
+        elif self.args.include_ram_user_detail and is_management:
             self.commands.append({"note": "dynamic: per-user ListAccessKeys/ListPoliciesForUser "
-                                          "(depends on ram/users result, bounded by --max-ram-users)"})
+                                          "(per account, bounded by --max-ram-users)"})
 
-        if not self.args.regions:
+        if not self.args.regions and is_management:
             self._warn_no_regions()
         for region in self.args.regions:
             for step in REGIONAL_STEPS:
@@ -348,7 +412,7 @@ class Collector:
                 if (step["product"], step["action"]) == ("ecs", "DescribeSecurityGroups"):
                     if not self.args.dry_run:
                         self._expand_security_groups(region, data)
-                    else:
+                    elif is_management:
                         self.commands.append({"note": f"dynamic: DescribeSecurityGroupAttribute per SG in {region} "
                                                       f"(bounded by --max-sg-attributes)"})
 
@@ -356,10 +420,110 @@ class Collector:
         if self.args.regions:
             self.run_aliyun("actiontrail/trails", "actiontrail", "DescribeTrails", region=self.args.regions[0])
 
-        if self.args.include_oss:
+        # OSS via ossutil uses its own credential config and cannot ride the
+        # assumed-role env, so per-member OSS is collected only for the account
+        # the operator is configured for (management).
+        if self.args.include_oss and self._cred_env is None:
             self._collect_oss()
+        elif self.args.include_oss and self._cred_env is not None:
+            self.coverage_gaps.append({
+                "label": f"{self._scope}/oss", "reason": "member-oss-skipped",
+                "detail": "OSS(ossutil) は assumed-role の env 認証に非対応のため当該メンバーでは未収集。"
+                          "当該アカウントの認証で ossutil を別途実行すること。",
+            })
 
-        self._finalize()
+    def _collect_members(self) -> None:
+        """AssumeRole into each RD member and collect its posture under
+        raw/accounts/<uid>/. A member we cannot assess is a coverage gap, never
+        silently 'clean'. The assumed identity is verified to prevent
+        misattributing data to the wrong account."""
+        if self.args.dry_run:
+            self.commands.append({
+                "note": f"dynamic: per-member AssumeRole into role '{self.args.assume_role_name}', then "
+                        f"read-only collection under raw/accounts/<uid>/ "
+                        f"(bounded by --max-rd-accounts={self.args.max_rd_accounts})"})
+            return
+
+        rd = self._load_raw("resourcedirectory/get")
+        master = str(rd.get("MasterAccountId")) if isinstance(rd, dict) else None
+        ident = self._load_raw("identity/caller-identity")
+        current = str(ident.get("AccountId")) if isinstance(ident, dict) else None
+        accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+        if not accounts:
+            self.coverage_gaps.append({
+                "label": "accounts", "reason": "no-member-list",
+                "detail": "ListAccounts が空/未取得。--rd-assess-members には管理/委任アカウントの権限が必要。"})
+            return
+
+        members = [a for a in accounts if isinstance(a, dict)
+                   and str(a.get("AccountId")) not in {master, current}]
+        assessed = failed = skipped = 0
+        for acct in members[: self.args.max_rd_accounts]:
+            uid = str(acct.get("AccountId") or "")
+            if not is_safe_identifier(uid):
+                continue
+            status = acct.get("Status")
+            if status not in (None, "", "CreateSuccess", "PromoteSuccess"):
+                self.accounts.append({"accountId": uid, "result": "skipped", "status": status})
+                skipped += 1
+                continue
+
+            creds = self._assume_role(uid, self.args.assume_role_name)
+            if not creds:
+                self.accounts.append({"accountId": uid, "result": "assume-failed",
+                                      "role": self.args.assume_role_name})
+                self.coverage_gaps.append({
+                    "label": f"accounts/{uid}", "reason": "assume-failed",
+                    "detail": f"AssumeRole '{self.args.assume_role_name}' 失敗。未評価=「問題なし」ではない。"
+                              "読み取り用ロールを当該アカウントに展開して再実行する。"})
+                failed += 1
+                continue
+
+            self._scope = f"accounts/{uid}"
+            self._cred_env = creds
+            try:
+                got = self.run_aliyun("identity/caller-identity", "sts", "GetCallerIdentity")
+                got_uid = str(got.get("AccountId")) if isinstance(got, dict) else None
+                if got_uid != uid:
+                    self.accounts.append({"accountId": uid, "result": "identity-mismatch", "got": got_uid})
+                    self.coverage_gaps.append({
+                        "label": f"accounts/{uid}", "reason": "identity-mismatch",
+                        "detail": f"assumed session が AccountId={got_uid!r}(期待 {uid})に解決。env-credential が "
+                                  "有効でない可能性。データ誤帰属を防ぐためスキップ。"})
+                    failed += 1
+                    continue
+                self._collect_account_scope(is_management=False)
+                self.accounts.append({"accountId": uid, "result": "assessed",
+                                      "displayName": acct.get("DisplayName")})
+                assessed += 1
+            finally:
+                self._scope = ""
+                self._cred_env = None
+
+        if len(members) > self.args.max_rd_accounts:
+            self.coverage_gaps.append({
+                "label": "accounts", "reason": "account-limit",
+                "detail": f"{len(members)} members; first {self.args.max_rd_accounts} assessed "
+                          "(raise --max-rd-accounts)."})
+        self.commands.append({"note": f"members: {assessed} assessed / {failed} failed / {skipped} skipped "
+                                      f"of {len(members)}"})
+
+    def _assume_role(self, uid: str, role_name: str) -> dict[str, str] | None:
+        if not is_safe_identifier(role_name):
+            return None
+        role_arn = f"acs:ram::{uid}:role/{role_name}"
+        data = self.run_aliyun(f"accounts/{uid}/_assume", "sts", "AssumeRole",
+                               {"RoleArn": role_arn, "RoleSessionName": self.args.role_session_name},
+                               sensitive=True)
+        creds = data.get("Credentials") if isinstance(data, dict) else None
+        if not isinstance(creds, dict):
+            return None
+        kid, sec, tok = creds.get("AccessKeyId"), creds.get("AccessKeySecret"), creds.get("SecurityToken")
+        if not (kid and sec and tok):
+            return None
+        return {"ALIBABA_CLOUD_ACCESS_KEY_ID": str(kid),
+                "ALIBABA_CLOUD_ACCESS_KEY_SECRET": str(sec),
+                "ALIBABA_CLOUD_SECURITY_TOKEN": str(tok)}
 
     def _resolve_regions(self) -> None:
         """With --all-regions, discover enabled regions via a read-only call."""
@@ -564,6 +728,10 @@ class Collector:
             "profile": self.args.profile,
             "assessedAccountId": account_id,
             "assessedArn": arn,
+            "multiAccount": bool(self.args.rd_assess_members),
+            "assumeRoleName": self.args.assume_role_name if self.args.rd_assess_members else None,
+            "memberAccountsAssessed": sum(1 for a in self.accounts if a.get("result") == "assessed"),
+            "memberAccounts": self.accounts,
             "cliVersion": self.cli_version,
             "dryRun": self.args.dry_run,
             "advisories": self.advisories,
@@ -582,13 +750,21 @@ class Collector:
         gap_line = ("COVERAGE: COMPLETE (no truncation/skip detected).\n" if not self.coverage_gaps
                     else f"COVERAGE: {len(self.coverage_gaps)} GAP(S) — see manifest.json coverageGaps; "
                          "do NOT read missing data as 'no problem'.\n")
+        ma_line = ""
+        if self.args.rd_assess_members:
+            n = sum(1 for a in self.accounts if a.get("result") == "assessed")
+            ma_line = (f"MULTI-ACCOUNT: {n} member account(s) assessed via AssumeRole "
+                       f"'{self.args.assume_role_name}' under raw/accounts/<uid>/. "
+                       "Members not assessed are in coverageGaps (NOT 'clean').\n")
         readme = (
             "Alibaba Cloud read-only evidence collection.\n"
-            "All calls are Describe/List/Get/Query/Head only. No resource was modified.\n"
-            "SENSITIVE: raw/ may contain account UID, RAM names, IPs, resource IDs.\n"
+            "All calls are Describe/List/Get/Query/Head only (+ AssumeRole for cross-account). "
+            "No resource was modified.\n"
+            "SENSITIVE: raw/ may contain account UID, RAM names, IPs, resource IDs. "
+            "Temp credentials from AssumeRole are NOT written to disk.\n"
             "Mask these before any external/public sharing.\n"
             "Block Public Access (OSS) is NOT collected by ossutil; verify via OSS API.\n"
-            + gap_line
+            + ma_line + gap_line
         )
         (self.out / "README.txt").write_text(readme, encoding="utf-8")
 
@@ -667,6 +843,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Also fetch per-bucket policy (implies --include-oss).")
     p.add_argument("--all-regions", action="store_true",
                    help="Discover enabled regions via DescribeRegions when --regions is omitted.")
+    p.add_argument("--rd-assess-members", action="store_true",
+                   help="Assess EVERY Resource Directory member account via AssumeRole "
+                        "(implies --include-rd-members). Needs management/delegated-admin creds.")
+    p.add_argument("--assume-role-name", default=DEFAULT_RD_ROLE,
+                   help=f"Cross-account role to assume in each member (default {DEFAULT_RD_ROLE}; "
+                        "prefer a dedicated read-only role).")
+    p.add_argument("--role-session-name", default="alicloud-assess",
+                   help="RoleSessionName for the AssumeRole audit trail.")
+    p.add_argument("--max-rd-accounts", type=int, default=200,
+                   help="Max member accounts to assess with --rd-assess-members.")
     p.add_argument("--max-ram-users", type=int, default=50)
     p.add_argument("--max-folders", type=int, default=100)
     p.add_argument("--max-sg-attributes", type=int, default=100)
@@ -684,10 +870,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error(f"invalid region id: {region!r}")
     if args.include_oss_acl:
         args.include_oss = True
+    if args.rd_assess_members:
+        args.include_rd_members = True  # need the member list to iterate
+    if not is_safe_identifier(args.assume_role_name):
+        p.error(f"invalid --assume-role-name: {args.assume_role_name!r}")
+    if not is_safe_identifier(args.role_session_name):
+        p.error(f"invalid --role-session-name: {args.role_session_name!r}")
     if args.max_pages < 1:
         p.error("--max-pages must be >= 1")
     if args.max_retries < 0:
         p.error("--max-retries must be >= 0")
+    if args.max_rd_accounts < 1:
+        p.error("--max-rd-accounts must be >= 1")
     return args
 
 

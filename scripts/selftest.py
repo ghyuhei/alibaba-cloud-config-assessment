@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect_evidence as ce  # noqa: E402
@@ -412,12 +413,83 @@ def test_schema_sync() -> None:
     check("schema: findings required", schema["properties"]["findings"]["items"]["required"] == ["id", "severity", "title"])
 
 
+def test_multi_account() -> None:
+    # ----- A) AssumeRole credential redaction (security-critical) -----
+    # The real run_aliyun path runs; only the subprocess is faked, so the
+    # redaction logic itself is exercised. The temp secret/token must NOT reach disk.
+    secret, token = "TopSecretAKSecret999XYZ", "STS.FakeSessionToken888ABC"
+    fake_stdout = json.dumps({"Credentials": {"AccessKeyId": "STS.AKID0001",
+                                              "AccessKeySecret": secret, "SecurityToken": token,
+                                              "Expiration": "2026-06-18T00:00:00Z"}})
+    tmp = tempfile.mkdtemp(prefix="ali-ma-")
+    col = ce.Collector(ce.parse_args(["--out", tmp, "--regions", "cn-hangzhou"]))
+    orig = ce.subprocess.run
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=fake_stdout, stderr="")
+    try:
+        creds = col._assume_role("1234567890123456", "ReadOnlyAuditRole")
+    finally:
+        ce.subprocess.run = orig
+    check("assume: creds parsed for in-memory use", bool(creds) and creds["ALIBABA_CLOUD_ACCESS_KEY_SECRET"] == secret)
+    saved = (pathlib.Path(tmp) / "raw/accounts/1234567890123456/_assume.json").read_text(encoding="utf-8")
+    check("assume: temp secret NOT written to disk", secret not in saved and token not in saved)
+    check("assume: saved record is redacted", "redacted: credential material" in saved)
+    check("assume: command log carries no secret", secret not in json.dumps(col.commands))
+
+    # ----- B) member iteration: skip master/self, gap on assume-fail & identity-mismatch -----
+    tmp2 = tempfile.mkdtemp(prefix="ali-ma2-")
+    col2 = ce.Collector(ce.parse_args(["--out", tmp2, "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    col2.save("raw/resourcedirectory/get.json", {"data": {"MasterAccountId": "1000", "RootFolderId": "r-1"}})
+    col2.save("raw/identity/caller-identity.json", {"data": {"AccountId": "1000"}})
+    col2.save("raw/resourcedirectory/accounts.json", {"data": {"Accounts": {"Account": [
+        {"AccountId": "1000", "Status": "CreateSuccess"},   # master -> skipped
+        {"AccountId": "2001", "Status": "CreateSuccess", "DisplayName": "ok"},
+        {"AccountId": "2002", "Status": "CreateSuccess"},   # assume fails
+        {"AccountId": "2003", "Status": "CreateSuccess"},   # identity mismatch
+    ]}}})
+    col2._assume_role = lambda uid, role: (None if uid == "2002"
+                                           else {"ALIBABA_CLOUD_ACCESS_KEY_ID": "k",
+                                                 "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "s",
+                                                 "ALIBABA_CLOUD_SECURITY_TOKEN": "t"})
+
+    scopes_seen: list[str] = []
+
+    def fake_run_aliyun(label, product, action, params=None, region=None, sensitive=False):
+        scopes_seen.append(col2._scope)
+        if action == "GetCallerIdentity":
+            uid = col2._scope.split("/")[-1] if col2._scope else "1000"
+            return {"AccountId": "9999" if uid == "2003" else uid}  # 2003 -> mismatch
+        return {}
+
+    col2.run_aliyun = fake_run_aliyun  # type: ignore[method-assign]
+    col2._collect_members()
+    results = {a["accountId"]: a["result"] for a in col2.accounts}
+    check("members: master/self excluded", "1000" not in results)
+    check("members: healthy member assessed", results.get("2001") == "assessed")
+    check("members: assume failure -> not assessed", results.get("2002") == "assume-failed")
+    check("members: identity mismatch caught", results.get("2003") == "identity-mismatch")
+    reasons = {g.get("reason") for g in col2.coverage_gaps}
+    check("members: failures recorded as coverage gaps",
+          "assume-failed" in reasons and "identity-mismatch" in reasons)
+    # 2001 collected under its own scope; 2002 (assume-failed) never entered a scope;
+    # the scope is always reset to "" afterward (no cred/scope leakage between members).
+    check("members: healthy member collected under accounts/2001 scope", "accounts/2001" in scopes_seen)
+    check("members: assume-failed member never scoped", "accounts/2002" not in scopes_seen)
+    check("members: scope reset after iteration", col2._scope == "" and col2._cred_env is None)
+
+    # ----- C) AssumeRole passes the action guard; writes still rejected -----
+    check("guard: AssumeRole allowed", ce.is_allowed_action("AssumeRole"))
+    check("guard: read-only check still rejects AssumeRole", not ce.is_read_only_action("AssumeRole"))
+    check("guard: write action still blocked", not ce.is_allowed_action("DeleteInstance"))
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
     print("== validation / schema ==")
     test_validation()
     test_schema_sync()
+    print("== multi-account (assume-role) ==")
+    test_multi_account()
     print("== mask parity (python ⇆ in-browser) ==")
     test_mask_parity()
     print("== pagination ==")

@@ -33,7 +33,7 @@ import re
 import sys
 from typing import Any
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 SCHEMA_VERSION = "1.0"
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
 _SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}

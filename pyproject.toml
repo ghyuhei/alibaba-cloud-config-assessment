@@ -1,0 +1,20 @@
+# Tooling config for the dev/CI quality gates. The runtime scripts themselves
+# depend on the Python standard library ONLY (no install needed to use the skill).
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+extend-exclude = []
+
+[tool.ruff.lint]
+# Real-bug + modernization rules. E501 (line length) is intentionally NOT enforced:
+# the scripts use a deliberately dense one-statement-per-line style.
+select = ["E4", "E7", "E9", "F", "B", "I", "UP", "SIM", "C4", "PIE"]
+# SIM103 would inline the IPv4/IPv6 "is global" predicates, but their explicit
+# per-range branch list is kept deliberately to mirror the in-browser JS 1:1
+# (mask parity). Keep the structure; ignore the lint.
+ignore = ["SIM103"]
+
+[tool.bandit]
+# Reports are gated at medium+ severity in CI (`-ll`). The Low-severity subprocess
+# findings (B404/B603/B607) are by design: every call is read-only, uses an argv
+# list (never shell=True), validates regions/identifiers, and passes no secrets.

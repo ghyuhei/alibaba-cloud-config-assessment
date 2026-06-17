@@ -203,8 +203,7 @@ class Collector:
             attempts = attempt + 1
             try:
                 proc = subprocess.run(
-                    cmd, check=False, text=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cmd, check=False, text=True, capture_output=True,
                     timeout=self.args.timeout, env=env,
                 )
             except subprocess.TimeoutExpired:
@@ -451,8 +450,7 @@ class Collector:
         if self.args.dry_run or shutil.which("aliyun") is None:
             return
         try:
-            proc = subprocess.run(["aliyun", "version"], text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=15)
+            proc = subprocess.run(["aliyun", "version"], text=True, capture_output=True, timeout=15)
             self.cli_version = (proc.stdout or proc.stderr or "").strip()[:200] or None
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             self.cli_version = None
@@ -534,8 +532,8 @@ class Collector:
         record: dict[str, Any] = {"label": label, "cmd": cmd,
                                   "started": dt.datetime.now(dt.timezone.utc).isoformat()}
         try:
-            proc = subprocess.run(cmd, check=False, text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=self.args.timeout)
+            proc = subprocess.run(cmd, check=False, text=True, capture_output=True,
+                                  timeout=self.args.timeout)
         except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
             record.update({"ok": False, "error": str(exc)})
             self.save(str(self.raw_path_for(label).relative_to(self.out)), record)

@@ -1,27 +1,67 @@
-name: selftest
+name: ci
 
 on:
   push:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
+      - name: Install dev linters (runtime scripts stay stdlib-only)
+        run: pip install ruff bandit
+      - name: Ruff
+        run: ruff check scripts/
+      - name: Bandit (security lint, medium+ severity)
+        run: bandit -r scripts/ -ll
+      - name: findings.schema.json is valid JSON
+        run: python3 -c "import json; json.load(open('references/findings.schema.json'))"
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Byte-compile scripts
         run: python3 -m py_compile scripts/*.py
-      - name: Run offline self-test
+      - name: Offline self-test (incl. mask parity + report JS syntax via node)
         run: python3 scripts/selftest.py
-      - name: Render example report (smoke test)
+      - name: Render example report (smoke) + strict quality gate
         run: |
           python3 scripts/render_report.py examples/findings.example.json -o /tmp/report.html
           test -s /tmp/report.html
           grep -q "Content-Security-Policy" /tmp/report.html
-      - name: Verify report loads no external resources
+          python3 scripts/render_report.py examples/findings.example.json --strict -o /tmp/report.strict.html
+      - name: Report loads zero external resources
         run: |
           ! grep -Eiq '<script[^>]+src=|<link |@import|XMLHttpRequest|fetch\(' /tmp/report.html
+      - name: Collector dry-run plan is read-only
+        run: |
+          python3 scripts/collect_evidence.py --dry-run --regions cn-hangzhou,ap-southeast-1 \
+            --include-rd-members --include-oss --out /tmp/ev
+          python3 - <<'PY'
+          import json
+          m = json.load(open('/tmp/ev/manifest.json'))
+          bad = [c['cmd'] for c in m['commands']
+                 if c.get('cmd') and len(c['cmd']) >= 3
+                 and not c['cmd'][2].startswith(('Describe', 'List', 'Get', 'Query', 'Head'))]
+          assert not bad, f"non-read-only planned: {bad}"
+          print(f"dry-run read-only OK: {m['commandCount']} commands")
+          PY

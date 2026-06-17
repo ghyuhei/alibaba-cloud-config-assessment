@@ -266,7 +266,8 @@ def compute_report_id(data: dict[str, Any]) -> str:
     if report.get("reportId"):
         return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(report["reportId"]))[:64]
     seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target', '')}"
-    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+    # Non-security: a short, stable localStorage key, not an integrity/auth digest.
+    return hashlib.sha1(seed.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def build_html(data: dict[str, Any], mask_default: bool) -> str:
@@ -301,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw = json.loads(src.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise SystemExit(f"JSON解析に失敗しました: {exc}")
+        raise SystemExit(f"JSON解析に失敗しました: {exc}") from exc
 
     data, warnings = normalize(raw)
     if args.strict and warnings:

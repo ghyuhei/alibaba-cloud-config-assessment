@@ -226,11 +226,12 @@ def test_collector() -> None:
     check("registry: all actions read-only", all(ce.is_read_only_action(s["action"]) for s in all_steps))
     check("registry: every step has label+product+action", all({"label", "product", "action"} <= set(s) for s in all_steps))
 
+    out = tempfile.mkdtemp(prefix="ali-args-")
     check_raises("args: invalid region rejected", SystemExit,
-                 lambda: ce.parse_args(["--regions", "bad region!", "--out", "/tmp/x"]))
-    a = ce.parse_args(["--regions", "ap-southeast-1,cn-hangzhou", "--out", "/tmp/x"])
+                 lambda: ce.parse_args(["--regions", "bad region!", "--out", out]))
+    a = ce.parse_args(["--regions", "ap-southeast-1,cn-hangzhou", "--out", out])
     check("args: regions parsed", a.regions == ["ap-southeast-1", "cn-hangzhou"])
-    a2 = ce.parse_args(["--include-oss-acl", "--out", "/tmp/x"])
+    a2 = ce.parse_args(["--include-oss-acl", "--out", out])
     check("args: --include-oss-acl implies --include-oss", a2.include_oss is True)
 
     tmp = tempfile.mkdtemp(prefix="ali-selftest-")

@@ -69,6 +69,7 @@
   "externalExposure": true,        // 任意(bool)。外部公開ベクタなら true → 先頭サマリに集約
   "estimatedSavings": "",          // 任意。costのみ。例 "¥約12,000/月"
   "tags": ["oss", "anonymous-write"], // 任意(文字列配列)
+  "relatedTo": ["EXPOSURE-003", "CP-001"], // 任意。関連finding ID配列(複合リスク/attack path)。HTMLで相互リンク化
   "references": [                  // 任意。関連リンク(配列)
     { "label": "Block Public Access", "url": "https://www.alibabacloud.com/help/en/oss/user-guide/block-public-access" }
   ]

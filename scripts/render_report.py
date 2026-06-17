@@ -352,6 +352,14 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .st-open{background:var(--crit-bg);color:var(--crit)} .st-triage{background:var(--med-bg);color:var(--med)}
   .st-prog{background:var(--low-bg);color:var(--low)} .st-accept{background:#f3e8ff;color:#6b21a8}
   .st-done{background:var(--ok-bg);color:var(--ok)} .st-na{background:#eceff3;color:var(--muted)}
+  .relchip{display:inline-block;margin:0 4px 2px 0;padding:1px 8px;border:1px solid var(--line);border-radius:999px;
+    font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-decoration:none;background:#fff}
+  .relchip:hover{border-color:var(--accent)}
+  .factions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+  .mini{font-size:11px;padding:3px 8px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer}
+  .mini:hover{border-color:var(--accent)}
+  #pillarBar{padding:0 0 6px}
+  #pillarBar b{color:var(--ink)}
   .empty{color:var(--muted);text-align:center;padding:30px}
   footer{color:var(--muted);font-size:11px;padding:18px 20px;max-width:1100px;margin:0 auto}
   .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;
@@ -377,6 +385,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     <button id="exportJson" class="primary">レビュー状態を保存 (JSON)</button>
     <button id="importBtn">レビュー状態を読込 (JSON)</button>
     <button id="exportHtml">注釈付きHTMLを保存</button>
+    <button id="exportCsv" title="findingをCSVで書き出し（Excel/チケット用、数式インジェクション対策済み）">CSVエクスポート</button>
     <button id="printBtn">印刷 / PDF</button>
     <input type="file" id="importFile" accept="application/json,.json" hidden>
   </div>
@@ -385,6 +394,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <div class="wrap">
   <div id="exposureBanner"></div>
   <div class="tiles" id="tiles"></div>
+  <div class="meta" id="pillarBar"></div>
   <div class="panel" id="progressPanel" hidden></div>
   <div class="panel" id="summaryPanel" hidden><h2>エグゼクティブサマリ</h2><div id="summaryBody"></div></div>
 
@@ -394,6 +404,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
       <select id="pillarSel"><option value="">全Pillar</option></select>
       <select id="statusSel"><option value="">全ステータス</option></select>
       <label class="chip"><input type="checkbox" id="expoOnly"> 外部公開のみ</label>
+      <button id="quickAction" class="chip" title="Critical/High かつ 未対応/トリアージ中だけを表示">要対応のみ</button>
+      <button id="resetFilter" class="chip" title="絞り込み条件をすべて解除">条件クリア</button>
       <select id="sortSel">
         <option value="sev">並び: Severity</option>
         <option value="status">並び: ステータス(未対応優先)</option>
@@ -492,7 +504,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function saveState(){ try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }catch(e){ if(!storageWarned){ storageWarned=true; toast("注意: ブラウザ保存に失敗しました(容量/権限)。JSON保存をご利用ください"); } } }
 
   // ---- filter state -------------------------------------------------------
-  var filter = {sev:new Set(SEV), pillar:"", status:"", expo:false, q:"", sort:"sev"};
+  var filter = {sev:new Set(SEV), pillar:"", status:"", expo:false, q:"", sort:"sev", quick:false};
+  var ACTION_STATUSES = {"未対応":1,"トリアージ中":1};  // "要対応のみ" preset
 
   // ---- dashboard ----------------------------------------------------------
   function sevCounts(){ var c={Critical:0,High:0,Medium:0,Low:0,Info:0}; findings.forEach(function(f){ c[f.severity]++; }); return c; }
@@ -517,6 +530,15 @@ _TEMPLATE = r"""<!DOCTYPE html>
     t.appendChild(tile(sc["未対応"]+sc["トリアージ中"]+sc["対応中"],"未完了(未対応/中)",""));
     t.appendChild(tile(sc["対応済み"],"対応済み",""));
   }
+  function renderPillarBar(){
+    var bar=$("pillarBar"); if(!bar) return; bar.textContent="";
+    var counts={}; findings.forEach(function(f){ var p=f.pillar||"(未分類)"; counts[p]=(counts[p]||0)+1; });
+    var labels={security:"セキュリティ",cost:"コスト","best-practice":"ベストプラクティス"};
+    Object.keys(counts).sort().forEach(function(k){ var s=ce("span"); var b=ce("b");
+      b.textContent=(labels[k]||k)+": "; s.appendChild(b); s.appendChild(document.createTextNode(counts[k]+"件")); bar.appendChild(s); });
+  }
+  function refreshSevChips(){ var cs=$("sevChips").children;
+    for(var i=0;i<cs.length;i++){ cs[i].setAttribute("aria-pressed", filter.sev.has(cs[i].textContent)?"true":"false"); } }
   function renderProgress(){
     var sc=statusCounts(), total=findings.length, p=$("progressPanel"); p.textContent="";
     if(!total){ p.hidden=true; return; } p.hidden=false;
@@ -591,11 +613,13 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(!filter.sev.has(f.severity)) return false;
     if(filter.pillar && f.pillar!==filter.pillar) return false;
     if(filter.status && entry(f.id).status!==filter.status) return false;
+    if(filter.quick && !ACTION_STATUSES[entry(f.id).status]) return false;
     if(filter.expo && f.externalExposure!==true) return false;
     if(filter.q){
       var e=entry(f.id);
       var hay=[f.id,f.title,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
-        f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),e.comment,e.reviewOwner]
+        f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),
+        (f.relatedTo||[]).join(" "),e.comment,e.reviewOwner]
         .filter(Boolean).join(" ").toLowerCase();
       if(hay.indexOf(filter.q)<0) return false;
     }
@@ -637,6 +661,18 @@ _TEMPLATE = r"""<!DOCTYPE html>
         rv.appendChild(document.createTextNode("  ")); });
       rk.appendChild(rv); body.appendChild(rk);
     }
+    if(Array.isArray(f.relatedTo)&&f.relatedTo.length){
+      var lk=ce("div","kv"); var lkk=ce("div","k"); lkk.textContent="関連 / 複合リスク (attack path)"; var lv=ce("div","v");
+      f.relatedTo.forEach(function(rid){ var id=String(rid); var a=ce("a","relchip"); a.href="#f-"+id; a.textContent=id;
+        a.addEventListener("click",function(ev){ if(ev.preventDefault) ev.preventDefault(); jumpTo(id); }); lv.appendChild(a); });
+      lk.appendChild(lkk); lk.appendChild(lv); body.appendChild(lk);
+    }
+    var actions=ce("div","factions");
+    var mdBtn=ce("button","mini"); mdBtn.type="button"; mdBtn.textContent="Markdownコピー";
+    mdBtn.addEventListener("click",function(){ copyText(findingMarkdown(f)); });
+    var lnBtn=ce("button","mini"); lnBtn.type="button"; lnBtn.textContent="リンクをコピー";
+    lnBtn.addEventListener("click",function(){ copyText(location.href.split("#")[0]+"#f-"+f.id); });
+    actions.appendChild(mdBtn); actions.appendChild(lnBtn); body.appendChild(actions);
     if(collapsed) body.hidden=true;
     head.style.cursor="pointer"; head.setAttribute("role","button"); head.setAttribute("tabindex","0");
     head.setAttribute("aria-expanded", collapsed?"false":"true");
@@ -688,11 +724,50 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function download(text,mime,name){ var blob=new Blob([text],{type:mime}); var url=URL.createObjectURL(blob);
     var a=ce("a"); a.href=url; a.download=name; document.body.appendChild(a); a.click();
     setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); },0); }
+  function fallbackCopy(text){ try{ var ta=ce("textarea"); ta.value=text; ta.setAttribute("readonly","");
+    ta.style.position="fixed"; ta.style.top="-1000px"; ta.style.opacity="0"; document.body.appendChild(ta);
+    ta.select(); var ok=document.execCommand&&document.execCommand("copy"); ta.remove(); return !!ok; }catch(e){ return false; } }
+  function copyText(text){ var done=function(){ toast("コピーしました"); };
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(done,function(){ if(fallbackCopy(text)) done(); else toast("コピーに失敗しました"); });
+    } else { if(fallbackCopy(text)) done(); else toast("コピーに失敗しました"); } }
+  // CSV cell: quote, double internal quotes, and neutralize spreadsheet formula
+  // injection (a leading =,+,-,@,TAB,CR is prefixed with ') — important because
+  // finding text is attacker-influenced (e.g. a resource name).
+  function csvCell(v){ var s=maskText(v==null?"":String(v)); if(/^[=+\-@\t\r]/.test(s)) s="'"+s;
+    return '"'+s.replace(/"/g,'""')+'"'; }
+  function exportCsv(){
+    var cols=[["id","ID"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
+      ["externalExposure","ExternalExposure"],["title","Title"],["scope","Scope"],["current","Current"],
+      ["expected","Expected"],["gap","Gap"],["risk","Risk"],["remediation","Remediation"],
+      ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],["estimatedSavings","EstimatedSavings"]];
+    var rows=[cols.map(function(c){return '"'+c[1]+'"';}).concat(['"Status"','"ReviewOwner"','"Comment"']).join(",")];
+    findings.forEach(function(f){ var e=entry(f.id);
+      var cells=cols.map(function(c){ return csvCell(f[c[0]]); });
+      cells.push(csvCell(e.status),csvCell(e.reviewOwner),csvCell(e.comment)); rows.push(cells.join(",")); });
+    download("﻿"+rows.join("\r\n"),"text/csv;charset=utf-8",fname("findings.csv"));
+    toast("CSVを書き出しました ("+findings.length+"件)"); }
+  function findingMarkdown(f){ var e=entry(f.id), md="### ["+f.severity+"] "+f.id+" "+maskText(f.title||"")+"\n\n";
+    if(f.externalExposure===true) md+="> ⚠ 外部公開\n\n";
+    [["pillar","Pillar"],["domain","Domain"],["scope","Scope"],["current","Current"],["expected","Expected"],
+     ["gap","Gap"],["risk","Risk"],["remediation","Remediation"],["validation","Validation"],["owner","Owner"],
+     ["confidence","Confidence"],["estimatedSavings","削減見込み"],["source","Source"]].forEach(function(p){
+       var v=f[p[0]]; if(v!=null&&v!=="") md+="- **"+p[1]+"**: "+maskText(String(v))+"\n"; });
+    md+="- **Status**: "+e.status+"\n";
+    if(e.reviewOwner) md+="- **ReviewOwner**: "+maskText(e.reviewOwner)+"\n";
+    if(e.comment) md+="- **Comment**: "+maskText(e.comment)+"\n"; return md; }
 
   $("maskBtn").addEventListener("click",function(){ masking=!masking; this.textContent="公開用マスク: "+(masking?"ON":"OFF");
     document.body.classList.toggle("maskon",masking); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
   $("expandBtn").addEventListener("click",function(){ collapsed=!collapsed; renderFindings(); });
   $("printBtn").addEventListener("click",function(){ window.print(); });
+  $("exportCsv").addEventListener("click",exportCsv);
+  $("quickAction").addEventListener("click",function(){ filter.sev=new Set(["Critical","High"]); filter.quick=true;
+    filter.status=""; $("statusSel").value=""; filter.expo=false; $("expoOnly").checked=false; refreshSevChips(); renderFindings();
+    toast("要対応(Critical/High × 未着手)のみ表示"); });
+  $("resetFilter").addEventListener("click",function(){ filter.sev=new Set(SEV); filter.quick=false; filter.pillar="";
+    filter.status=""; filter.expo=false; filter.q=""; $("pillarSel").value=""; $("statusSel").value=""; $("expoOnly").checked=false;
+    $("search").value=""; refreshSevChips(); renderFindings(); });
   $("exportJson").addEventListener("click",function(){
     download(JSON.stringify({reportId:REPORT_ID,savedAt:new Date().toISOString(),state:state},null,2),
       "application/json", fname("review.json")); toast("レビュー状態を書き出しました"); });
@@ -715,7 +790,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- init ---------------------------------------------------------------
   if(masking) document.body.classList.add("maskon");
   $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
-  renderMeta(); renderTiles(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
+  renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
+  // Deep-link: open directly at a finding when the URL carries #f-<id>.
+  if(location.hash){ var hel=document.getElementById(location.hash.slice(1)); if(hel&&hel.scrollIntoView) hel.scrollIntoView({block:"start"}); }
 })();
 </script>
 </body>

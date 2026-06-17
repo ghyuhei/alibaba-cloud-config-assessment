@@ -56,7 +56,7 @@
       "remediation": "公網接続を解放(無効化)、ホワイトリストを特定CIDRへ、パスワード/ACL認証を有効化",
       "validation": "DescribeSecurityIps に 0.0.0.0/0 が無い、公網接続なし、認証有効",
       "owner": "Platform/Data", "confidence": "High", "externalExposure": true,
-      "tags": ["redis", "0.0.0.0/0", "no-auth"]
+      "tags": ["redis", "0.0.0.0/0", "no-auth"], "relatedTo": ["EXPOSURE-003", "CP-001"]
     },
     {
       "id": "EXPOSURE-003", "severity": "High", "pillar": "security", "domain": "external-exposure",
@@ -104,7 +104,8 @@
       "risk": "インシデント時の追跡性低下・監査不備",
       "remediation": "マルチアカウントtrailを作成し、配信先(SLS/OSS)を保護(改変防止・暗号化)",
       "validation": "DescribeTrails にマルチアカウントtrailがあり Status=有効",
-      "owner": "Security/Audit", "confidence": "High", "externalExposure": false
+      "owner": "Security/Audit", "confidence": "High", "externalExposure": false,
+      "relatedTo": ["CP-001"]
     },
     {
       "id": "COST-001", "severity": "Medium", "pillar": "cost", "domain": "cost",

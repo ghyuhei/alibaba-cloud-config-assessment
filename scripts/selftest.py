@@ -124,6 +124,23 @@ def test_render() -> None:
     html_m = rr.build_html(rr.mask_data(data2), mask_default=True)
     check("html(masked): UID redacted in output", "1234567890123456" not in html_m)
 
+    # Round 4 UX: CSV export must neutralize spreadsheet formula injection, and
+    # the report must keep the new controls while staying fully offline.
+    tmpl = rr._TEMPLATE
+    check("ux: CSV export present", "function exportCsv" in tmpl and 'id="exportCsv"' in tmpl)
+    check("ux: CSV formula-injection guard", "function csvCell" in tmpl and r"/^[=+\-@\t\r]/" in tmpl)
+    check("ux: clipboard copy + markdown", "function copyText" in tmpl and "function findingMarkdown" in tmpl)
+    check("ux: relatedTo cross-links", "f.relatedTo" in tmpl and "relchip" in tmpl)
+    check("ux: quick triage + reset presets", 'id="quickAction"' in tmpl and 'id="resetFilter"' in tmpl)
+    check("ux: deep-link handler", "location.hash" in tmpl)
+    data3, _ = rr.normalize({"findings": [
+        {"id": "A1", "severity": "Critical", "title": "x", "relatedTo": ["B2"]},
+        {"id": "B2", "severity": "High", "title": "y"}]})
+    html3 = rr.build_html(data3, mask_default=False)
+    check("ux: relatedTo embedded in payload", '\\"relatedTo\\"' in html3 or '"relatedTo"' in json.dumps(data3))
+    for pat in [r'<script[^>]+src\s*=', r'<link\b', r'@import', r'\bfetch\s*\(', r'XMLHttpRequest']:
+        check("ux: still no external loader " + pat, re.search(pat, html3, re.I) is None)
+
 
 # ---------------------------------------------------------------------------
 # mask parity: the in-browser maskText() must match Python mask_value() so the
@@ -164,6 +181,17 @@ def test_mask_parity() -> None:
     py_out = [rr.mask_value(x) for x in _PARITY_INPUTS]
     for i, (a, b) in enumerate(zip(js_out, py_out)):
         check(f"mask parity[{i}]: {_PARITY_INPUTS[i][:28]!r}", a == b)
+
+    # Syntax-check the embedded report IIFE so a typo can't ship a broken report.
+    main = re.search(r"<script>\s*\n(\(function\(\).*?)</script>", rr._TEMPLATE, re.S)
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+        fh.write(main.group(1) if main else "syntax error")
+        js_path = fh.name
+    try:
+        rc = subprocess.run([node, "--check", js_path], capture_output=True, text=True)
+    finally:
+        os.unlink(js_path)
+    check("report JS: valid syntax (node --check)", rc.returncode == 0)
 
 
 # ---------------------------------------------------------------------------

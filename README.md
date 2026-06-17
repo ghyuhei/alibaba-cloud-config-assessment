@@ -216,3 +216,13 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 - 一部のAPI Action名は時期・partitionで差があるため、`references/evidence-commands.md` では未確認のものを `要API Explorer確認` と明記している。Claudeは確認できない事項を事実として断定しない。
 - 準拠フレーム(等保2.0/MLPS、CIS、PCI、ISO等)は対象組織の版・適用範囲に合わせて確認すること。
 - 公式ドキュメントのアンカーは `references/source-map.md`(Last reviewed 記載)。
+
+---
+
+## プロジェクト情報
+
+- **バージョン**: 1.1.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **ライセンス**: MIT([`LICENSE`](LICENSE))。
+- **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
+- **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。
+- **品質ゲート**: `python3 scripts/selftest.py`(140チェック)、`render_report.py --strict`。

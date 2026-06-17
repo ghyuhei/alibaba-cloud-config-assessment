@@ -17,6 +17,8 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -59,13 +61,26 @@ def test_render() -> None:
     check("escape: no raw '&'", "&" not in esc)
     check("escape: produces \\u003c", "\\u003c" in esc)
 
-    masked = rr.mask_value("key LTAI5tABCDEFGH uid 1234567890123456 ip 10.20.30.40 mail a.b@c.com")
+    masked = rr.mask_value("key LTAI5tABCDEFGH uid 1234567890123456 pub 47.88.1.1 mail a.b@c.com")
     check("mask: AccessKey redacted", "LTAI5tABCDEFGH" not in masked and "LTAI****" in masked)
+    check("mask: STS temp key redacted", "STS.NUojABCDEFGH1234" not in rr.mask_value("p STS.NUojABCDEFGH1234"))
     check("mask: UID redacted", "1234567890123456" not in masked)
-    check("mask: IP redacted", "10.20.30.40" not in masked and "x.x.x.x" in masked)
+    check("mask: public IPv4 redacted", "47.88.1.1" not in masked and "x.x.x.x" in masked)
     check("mask: email redacted", "a.b@c.com" not in masked)
-    nested = rr.mask_data({"a": ["ip 10.0.0.1", {"b": "LTAI5tZZZZZZZZ"}]})
-    check("mask_data recurses", "10.0.0.1" not in json.dumps(nested) and "LTAI5tZZZZZZZZ" not in json.dumps(nested))
+    # Behavior contract: sentinels & non-routable addresses are PRESERVED (they are
+    # the finding itself / not externally attributable). Regressions here are severe.
+    check("mask: 0.0.0.0/0 preserved (exposure signal)", rr.mask_value("sg 0.0.0.0/0 :22") == "sg 0.0.0.0/0 :22")
+    check("mask: private IPv4 preserved", rr.mask_value("vm 10.20.30.40") == "vm 10.20.30.40")
+    check("mask: loopback/broadcast preserved",
+          rr.mask_value("127.0.0.1 255.255.255.255") == "127.0.0.1 255.255.255.255")
+    check("mask: invalid quad (octet>255) preserved", rr.mask_value("ver 999.1.2.3") == "ver 999.1.2.3")
+    check("mask: public IPv6 redacted", "2400:3200:baba::1" not in rr.mask_value("eip 2400:3200:baba::1"))
+    check("mask: IPv6 sentinels preserved",
+          rr.mask_value("lb ::/0 host ::1") == "lb ::/0 host ::1")
+    check("mask: MAC address preserved (not IPv6)", rr.mask_value("mac 00:1a:2b:3c:4d:5e") == "mac 00:1a:2b:3c:4d:5e")
+    nested = rr.mask_data({"a": ["pub 47.88.1.1", {"b": "LTAI5tZZZZZZZZ"}], "keep": "0.0.0.0/0"})
+    check("mask_data recurses (redacts public)", "47.88.1.1" not in json.dumps(nested) and "LTAI5tZZZZZZZZ" not in json.dumps(nested))
+    check("mask_data preserves 0.0.0.0/0", "0.0.0.0/0" in json.dumps(nested))
 
     check_raises("normalize: non-dict top -> SystemExit", SystemExit, lambda: rr.normalize([1, 2]))
     check_raises("normalize: findings not list -> SystemExit", SystemExit, lambda: rr.normalize({"findings": "x"}))
@@ -111,6 +126,47 @@ def test_render() -> None:
 
 
 # ---------------------------------------------------------------------------
+# mask parity: the in-browser maskText() must match Python mask_value() so the
+# 表示上 toggle and the authoritative --mask path never disagree. Skipped (not
+# failed) when Node.js is unavailable, keeping the suite dependency-free.
+# ---------------------------------------------------------------------------
+_PARITY_INPUTS = [
+    "安全组 0.0.0.0/0 SSH(22)", "SourceCidrIp=0.0.0.0/0", "Ipv6SourceCidrIp=::/0",
+    "EIP 2400:3200:baba::1", "240e:3b7:3251:1d00::100", "2603:1030::1", "2001:db8::1",
+    "47.88.1.1 10.20.30.40 192.168.1.1 172.16.5.4 172.32.0.1",
+    "127.0.0.1 255.255.255.255 169.254.1.1",
+    "100.64.0.1 203.0.113.5 198.51.100.9 192.0.2.1 198.18.0.1 192.88.99.1",
+    "999.1.2.3 256.1.1.1 1.2.3.4", "LTAI5tABCDEFGH STS.NUojABCDEFGH1234",
+    "1234567890123456 a.b@c.com", "00:1a:2b:3c:4d:5e 12:34:56",
+    "::1 :: dead:beef::cafe fe80::1 fc00::1234 ff02::1", "8.8.8.8 1.1.1.1 240.0.0.1",
+]
+
+
+def test_mask_parity() -> None:
+    node = shutil.which("node")
+    if not node:
+        print("SKIP: mask parity (node.js not found)")
+        return
+    src = rr._TEMPLATE
+    start = src.index("function ipv4IsGlobal")
+    end = src.index("function setText(el,t)")
+    js_funcs = src[start:end].rstrip().rstrip("\n")
+    harness = ("var masking=true;\n" + js_funcs + "\nvar inp=" + json.dumps(_PARITY_INPUTS)
+               + ";\nconsole.log(JSON.stringify(inp.map(function(x){return maskText(x);})));\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+        fh.write(harness)
+        harness_path = fh.name
+    try:
+        out = subprocess.check_output([node, harness_path], text=True, timeout=30)
+    finally:
+        os.unlink(harness_path)
+    js_out = json.loads(out)
+    py_out = [rr.mask_value(x) for x in _PARITY_INPUTS]
+    for i, (a, b) in enumerate(zip(js_out, py_out)):
+        check(f"mask parity[{i}]: {_PARITY_INPUTS[i][:28]!r}", a == b)
+
+
+# ---------------------------------------------------------------------------
 # collect_evidence
 # ---------------------------------------------------------------------------
 def test_collector() -> None:
@@ -153,6 +209,8 @@ def test_collector() -> None:
 def main() -> int:
     print("== render_report ==")
     test_render()
+    print("== mask parity (python ⇆ in-browser) ==")
+    test_mask_parity()
     print("== collect_evidence ==")
     test_collector()
     print()

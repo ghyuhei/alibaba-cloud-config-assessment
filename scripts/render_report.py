@@ -37,17 +37,96 @@ SCHEMA_VERSION = "1.0"
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
 _SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}
 
-_AK_RE = re.compile(r"LTAI[0-9A-Za-z]{6,}")
+# Redaction targets (see README "機微情報の扱い"). We redact values that are
+# externally attributable to the assessed account:
+#   * Credential identifiers: long-term AccessKey IDs (LTAI…) and STS temporary
+#     access-key IDs (STS.…). AccessKey *secrets* have no stable prefix and must
+#     never appear in read-only evidence, so they are not regex-targetable here.
+#   * Account UIDs (16–20 digit run).
+#   * Public (globally-routable) IPv4/IPv6 addresses — i.e. EIP / 公網IP.
+#   * Email addresses.
+# We deliberately do NOT touch sentinels and non-routable addresses such as
+# ``0.0.0.0/0`` (the exposure finding itself), broadcast, loopback, link-local,
+# or RFC1918/ULA private ranges: they are not externally attributable and are
+# frequently the substance of the finding. This mirrors the SKILL threat model
+# ("公網IP/EIP" = *public*). The Python ``--mask`` path is authoritative; the
+# in-browser toggle replicates this logic best-effort (documented as 表示上).
+_AK_RE = re.compile(r"\b(?:LTAI|STS\.)[0-9A-Za-z]{6,}")
 _UID_RE = re.compile(r"\b\d{16,20}\b")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# Permissive IPv6 candidate matcher; each hit is validated with ipaddress before
+# masking, so non-addresses (MACs, "12:34:56") and sentinels (::, ::1) pass through.
+_IPV6_RE = re.compile(r"\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}\b")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
+# IPv4/IPv6 "is this a public, externally-attributable address?" predicates.
+# Implemented with plain arithmetic so they are byte-for-byte equivalent to the
+# in-browser ipv4IsGlobal/ipv6IsGlobal mirror (verified by selftest parity).
+def _ipv4_is_global(octets: tuple[int, int, int, int]) -> bool:
+    a, b = octets[0], octets[1]
+    if a in (0, 10, 127) or a >= 224:
+        return False  # unspecified / private-A / loopback / multicast+reserved
+    if a == 255 and b == 255:
+        return False  # broadcast 255.255/16
+    if a == 172 and 16 <= b <= 31:
+        return False  # 172.16/12 private
+    if a == 192 and b == 168:
+        return False  # 192.168/16 private
+    if a == 192 and b == 0:
+        return False  # 192.0.0/24, 192.0.2/24 (IETF protocol / documentation)
+    if a == 169 and b == 254:
+        return False  # link-local
+    if a == 100 and 64 <= b <= 127:
+        return False  # CGNAT 100.64/10
+    if a == 198 and b in (18, 19):
+        return False  # benchmarking 198.18/15
+    if a == 198 and b == 51:
+        return False  # 198.51.100/24 documentation
+    if a == 203 and b == 0:
+        return False  # 203.0.113/24 documentation
+    return True
+
+
+def _ipv6_is_global(raw: str) -> bool:
+    s = raw.lower()
+    first = s.split(":")[0]
+    if not re.fullmatch(r"[0-9a-f]{1,4}", first):
+        return False  # leading "::" (::, ::1, ::/0 …) → not global
+    value = int(first, 16)
+    if value < 0x2000 or value > 0x3fff:
+        return False  # only 2000::/3 is IANA global-unicast (real public IPv6)
+    if s.startswith("2001:db8"):
+        return False  # documentation 2001:db8::/32
+    return True
+
+
+def _mask_ipv4(match: re.Match) -> str:
+    raw = match.group(0)
+    parts = raw.split(".")
+    if len(parts) != 4:
+        return raw
+    try:
+        octets = tuple(int(p) for p in parts)
+    except ValueError:  # pragma: no cover - regex guarantees digits
+        return raw
+    if any(n < 0 or n > 255 for n in octets):
+        return raw  # octet > 255 → not an IP (e.g. a version string); leave as-is
+    return "x.x.x.x" if _ipv4_is_global(octets) else raw  # preserve 0.0.0.0, private, loopback…
+
+
+def _mask_ipv6(match: re.Match) -> str:
+    raw = match.group(0)
+    return "xx:xx::xx" if _ipv6_is_global(raw) else raw  # preserve ::, ::1, fe80::, fc00::…
+
+
 def mask_value(text: str) -> str:
-    text = _AK_RE.sub(lambda m: m.group(0)[:4] + "****", text)
-    text = _UID_RE.sub(lambda m: m.group(0)[:4] + "****" + m.group(0)[-4:], text)
-    text = _IPV4_RE.sub("x.x.x.x", text)
+    # Email first so AK/UID/IP passes cannot chew up address-shaped local parts.
     text = _EMAIL_RE.sub("****@****", text)
+    text = _AK_RE.sub(lambda m: m.group(0)[:4] + "****", text)
+    text = _IPV6_RE.sub(_mask_ipv6, text)
+    text = _IPV4_RE.sub(_mask_ipv4, text)
+    text = _UID_RE.sub(lambda m: m.group(0)[:4] + "****" + m.group(0)[-4:], text)
     return text
 
 
@@ -355,13 +434,43 @@ _TEMPLATE = r"""<!DOCTYPE html>
 
   function $(id){ return document.getElementById(id); }
   function ce(tag,cls){ var e=document.createElement(tag); if(cls)e.className=cls; return e; }
+  // Mirror of render_report.py masking. The Python --mask path is authoritative
+  // (uses ipaddress); this toggle is 表示上 (presentational) and matches it on the
+  // common cases: only globally-routable IPs are redacted; 0.0.0.0/private/loopback
+  // and the ::/sentinel forms are preserved.
+  function ipv4IsGlobal(s){
+    var p=s.split("."); if(p.length!==4) return false;
+    var o=[],i,n; for(i=0;i<4;i++){ n=parseInt(p[i],10); if(isNaN(n)||n<0||n>255||!/^\d{1,3}$/.test(p[i])) return false; o.push(n); }
+    var a=o[0],b=o[1];
+    if(a===0||a===10||a===127||a>=224) return false;            // unspecified/private-A/loopback/multicast+reserved
+    if(a===255&&b===255) return false;                          // broadcast-ish 255.255/16
+    if(a===172&&b>=16&&b<=31) return false;                     // 172.16/12
+    if(a===192&&b===168) return false;                          // 192.168/16
+    if(a===192&&b===0) return false;                            // 192.0.0/24, 192.0.2/24 (doc/reserved)
+    if(a===169&&b===254) return false;                          // link-local
+    if(a===100&&b>=64&&b<=127) return false;                    // CGNAT 100.64/10
+    if(a===198&&(b===18||b===19)) return false;                 // benchmark 198.18/15
+    if(a===198&&b===51) return false;                           // 198.51.100/24 (doc)
+    if(a===203&&b===0) return false;                            // 203.0.113/24 (doc)
+    return true;
+  }
+  function ipv6IsGlobal(s){
+    s=s.toLowerCase();
+    var first=s.split(":")[0];
+    if(!/^[0-9a-f]{1,4}$/.test(first)) return false;            // leading ':' (::, ::1 …) → not global
+    var v=parseInt(first,16);
+    if(isNaN(v)||v<0x2000||v>0x3fff) return false;              // only 2000::/3 global unicast
+    if(s.indexOf("2001:db8")===0) return false;                // documentation 2001:db8::/32
+    return true;
+  }
   function maskText(t){
     if(!masking || t==null) return t;
     return String(t)
-      .replace(/LTAI[0-9A-Za-z]{6,}/g,function(m){return m.slice(0,4)+"****";})
-      .replace(/\b\d{16,20}\b/g,function(m){return m.slice(0,4)+"****"+m.slice(-4);})
-      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,"x.x.x.x")
-      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"****@****");
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"****@****")
+      .replace(/\b(?:LTAI|STS\.)[0-9A-Za-z]{6,}/g,function(m){return m.slice(0,4)+"****";})
+      .replace(/\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}\b/g,function(m){return ipv6IsGlobal(m)?"xx:xx::xx":m;})
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,function(m){return ipv4IsGlobal(m)?"x.x.x.x":m;})
+      .replace(/\b\d{16,20}\b/g,function(m){return m.slice(0,4)+"****"+m.slice(-4);});
   }
   function setText(el,t){ el.textContent = maskText(t==null?"":String(t)); return el; }
 

@@ -1,0 +1,107 @@
+# findings.json スキーマ（評価 → HTMLレンダラの契約）
+
+評価が終わったら、この形式で `findings.json` を作る。`scripts/render_report.py` がこれを読み、対話型HTMLレポートを生成する。
+**このスキーマと `render_report.py` は一対。フィールド名を変えるときは両方を直す。**
+
+## トップレベル
+
+```jsonc
+{
+  "schemaVersion": "1.0",          // 必須。現行 "1.0"
+  "report": { ... },               // 必須。レポートのメタ情報
+  "summary": { ... },              // 任意。エグゼクティブサマリ
+  "findings": [ ... ]              // 必須。finding配列(0件以上)
+}
+```
+
+## report（メタ情報, オブジェクト）
+
+```jsonc
+{
+  "title": "Alibaba Cloud 設定評価レポート",   // 任意(既定あり)
+  "generatedAt": "2026-06-17",                 // 任意。生成日
+  "partition": "international",                 // 任意。"china" | "international"
+  "scope": "resource-directory",               // 任意。"single-account" | "resource-directory"
+  "assessmentType": "live",                    // 任意。"artifact" | "live" | "delta" | "remediation"
+  "target": "<account UID / RD name>",         // 任意。対象(機微: マスク対象)
+  "regions": ["ap-southeast-1", "cn-hangzhou"],// 任意。対象region
+  "evidenceLocation": "./alicloud-evidence-20260617",  // 任意
+  "expectedStateBasis": "等保2.0 + 社内標準 + CIS",     // 任意
+  "constraints": "メンバーアカウントの一部は権限不足で未評価", // 任意
+  "assessor": "<name/team>"                     // 任意
+}
+```
+
+## summary（任意, オブジェクト）
+
+```jsonc
+{
+  "overview": "総評(プレーンテキスト。改行可)",
+  "topRisks": ["最大リスク1", "最大リスク2"],
+  "immediateActions": ["即時対応1", "即時対応2"]
+}
+```
+
+> すべてプレーンテキストとして安全に描画される(HTMLは解釈しない)。Markdownの見出し記法等は使わず、素の文章+改行で書く。
+
+## findings（必須, 配列）
+
+各要素:
+
+```jsonc
+{
+  "id": "EXPOSURE-001",            // 必須。一意。prefixは finding-taxonomy.md に従う
+  "severity": "Critical",          // 必須。"Critical"|"High"|"Medium"|"Low"|"Info"
+  "pillar": "security",            // 必須。"security"|"cost"|"best-practice"
+  "domain": "external-exposure",   // 任意。finding-taxonomy.md の domain
+  "title": "OSSバケットが匿名書き込み可能", // 必須
+  "scope": "acct 1234****:oss/<bucket>",   // 任意
+  "evidence": "ossutil stat → ACL=public-read-write", // 任意
+  "current": "バケットACLが public-read-write",        // 任意(推奨)
+  "expected": "private + Block Public Access 有効",     // 任意(推奨)
+  "gap": "匿名の読み書きが可能",                         // 任意(推奨)
+  "risk": "データ改ざん・暗号化型攻撃・情報漏えい",       // 任意(推奨)
+  "remediation": "ACLをprivateへ。アカウントレベルBPAを有効化。bucket policyの匿名Allowを削除。", // 任意(推奨)
+  "validation": "GetBucketPublicAccessBlock で BlockPublicAccess=true、GetBucketAcl=private", // 任意(推奨)
+  "owner": "Platform/Storage",     // 任意
+  "confidence": "High",            // 任意。"High"|"Medium"|"Low"
+  "source": "OSS Block Public Access doc", // 任意
+  "externalExposure": true,        // 任意(bool)。外部公開ベクタなら true → 先頭サマリに集約
+  "estimatedSavings": "",          // 任意。costのみ。例 "¥約12,000/月"
+  "tags": ["oss", "anonymous-write"], // 任意(文字列配列)
+  "references": [                  // 任意。関連リンク(配列)
+    { "label": "Block Public Access", "url": "https://www.alibabacloud.com/help/en/oss/user-guide/block-public-access" }
+  ]
+}
+```
+
+### レンダラが付与する「レビュー入力」（findings.json には書かない）
+
+HTMLレポート上で各findingに付く、レビュアー編集用フィールド。これらは**入力時にブラウザのlocalStorageへ保存**され、JSONで書き出し/読込できる。`findings.json` には含めない。
+
+- `status`: `未対応`(既定) / `トリアージ中` / `対応中` / `リスク受容` / `対応済み` / `対象外`
+- `comment`: 自由記入
+- `reviewOwner`: レビュー時のowner上書き(任意)
+
+## 検証ルール（render_report.py が行う最低限のチェック）
+
+- トップレベルに `findings`(配列)が必須。`report` は無ければ既定で補完。
+- 各findingに `id`・`severity`・`title` が必須。`severity` は5種のいずれか(未知値は `Info` 扱い+警告)。
+- `id` は重複不可(重複時は警告し、後勝ちにせず両方残すが状態保存キーが衝突しうるため修正を促す)。
+- 文字列はすべてプレーンテキストとして扱い、HTMLとして解釈しない(XSS対策)。
+
+## 最小例
+
+```json
+{
+  "schemaVersion": "1.0",
+  "report": { "title": "Alibaba Cloud 設定評価", "partition": "international", "scope": "single-account", "generatedAt": "2026-06-17" },
+  "summary": { "overview": "外部公開2件(うちCritical1件)を検出。", "topRisks": ["OSS匿名書き込み"], "immediateActions": ["OSS BPA有効化"] },
+  "findings": [
+    { "id": "EXPOSURE-001", "severity": "Critical", "pillar": "security", "domain": "external-exposure",
+      "title": "OSSバケットが匿名書き込み可能", "current": "ACL=public-read-write", "expected": "private + BPA",
+      "gap": "匿名read/write可", "risk": "情報漏えい/改ざん", "remediation": "ACL=private, BPA有効化",
+      "validation": "GetBucketAcl=private", "confidence": "High", "externalExposure": true }
+  ]
+}
+```

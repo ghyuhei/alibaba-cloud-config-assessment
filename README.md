@@ -1,0 +1,198 @@
+# Alibaba Cloud 設定評価 Skill
+
+Alibaba Cloud (阿里云 / Aliyun) のアカウント設定を、**セキュリティ・コスト効率・ベストプラクティス**の3観点で評価し、
+最後に**対話型HTMLレポート**(ステータス・コメント入力可)を出力する Claude Code Skill。
+
+エンタープライズ利用を前提とし、**外部公開(インターネット露出)を最優先のリスク**として扱う。
+読み取り専用が既定で、設定変更は一切行わない。マルチアカウント(Resource Directory / 资源目录)に対応する。
+
+---
+
+## インストール
+
+```bash
+# Claude Code のスキルとして使う(推奨): スキルディレクトリ配下に置く
+git clone https://github.com/ghyuhei/alibaba-cloud-config-assessment.git \
+  ~/.claude/skills/alibaba-cloud-config-assessment
+```
+
+`~/.claude/skills/` 配下に置くと Claude Code が自動認識する(`SKILL.md` の `when_to_use` で起動)。
+補助スクリプトは **Python 3.9+ 標準ライブラリのみ**で追加インストール不要。動作確認は `python3 scripts/selftest.py`。
+
+> セキュリティ注記: このリポジトリには実アカウントの値は含まれない(generic guidance + scripts + プレースホルダの example のみ)。実運用で生成する証跡(`raw/`)・`findings.json`・未マスクHTMLは**コミットしない**(同梱の `.gitignore` で除外済み)。
+
+## これは何をするか（価値）
+
+- **外部公開の総点検**: OSS public ACL / Block Public Access、安全组の `0.0.0.0/0`、internet向けLB、RDS/Redis等のpublic接続+全許可ホワイトリスト、ACK public API server、公開イメージ/スナップショットなどを横断で検出。
+- **アイデンティティ統制**: root AccessKey、RAMユーザーのAK衛生・MFA・パスワードポリシー、過剰権限、Resource Directory / Control Policy、委任管理。
+- **監査・検知**: ActionTrail(マルチアカウントtrail)、Cloud Config(等保2.0/CIS、アカウントグループ集約)、Security Center CSPM(云平台配置检查)。
+- **暗号化**: KMS鍵ローテーション、ディスク/OSS/RDSの暗号化。
+- **コスト効率**: アイドルEIP/ディスク/SLB、停止課金、スナップショット、Savings Plan/RI、OSSストレージクラス、SLS保持、予算/タグ配賦。
+- **成果物**: 各findingを `Current/Expected/Gap/Risk/Remediation/Validation` で出し、**追跡可能なHTMLレポート**(ステータス・コメント・owner、JSON書き出し/読込、公開用マスク、印刷/PDF)を生成。
+
+「決定論的な1コマンドツール」ではなく、Claudeが証跡を解釈して判断する**Skill**。証跡収集とHTML生成だけを補助スクリプトが担う。
+
+---
+
+## 使い方（クイックスタート）
+
+Claudeに自然文で依頼するだけでよい。例:
+
+> 「このAlibaba Cloud(国際サイト、Resource Directory)をセキュリティ・コスト・ベストプラクティスで評価して、外部公開を最優先で見て、HTMLレポートにして」
+
+Claudeは `alibaba-cloud-config-assessment` Skillを使い、次の流れで進める。
+
+1. **分類と境界確認**: Artifact review か Live assessment か、partition(中国/国際)、scope(単一/Resource Directory)、対象region。
+2. **証跡収集(読み取り専用)**: 承認後、`scripts/collect_evidence.py` または `references/evidence-commands.md` のコマンドで収集。
+3. **差分評価**: `references/` の評価軸で `Current/Expected/Gap/Risk/Remediation/Validation` を作成。
+4. **HTML出力**: `findings.json` を生成し、`scripts/render_report.py` で対話型HTMLにする。
+
+### 補助スクリプトを手動で動かす場合
+
+```bash
+SKILL=~/.claude/skills/alibaba-cloud-config-assessment
+
+# 1) 収集計画の確認（ネットワークにアクセスしない）
+python3 "$SKILL/scripts/collect_evidence.py" \
+  --profile ro --partition international \
+  --regions ap-southeast-1,cn-hangzhou \
+  --include-rd-members --out ./alicloud-evidence --dry-run
+
+# 2) 承認後の収集（Describe/List/Get/Query/Head のみ実行）
+python3 "$SKILL/scripts/collect_evidence.py" \
+  --profile ro --partition international \
+  --regions ap-southeast-1,cn-hangzhou \
+  --include-rd-members --include-ram-user-detail --out ./alicloud-evidence
+
+# 3) findings.json から HTML レポートを生成
+python3 "$SKILL/scripts/render_report.py" findings.json -o alicloud-assessment-$(date +%Y%m%d).html
+
+# 公開・外部提出用に機微情報をマスクして生成
+python3 "$SKILL/scripts/render_report.py" findings.json --mask -o alicloud-assessment.public.html
+```
+
+### サンプルで動作確認
+
+```bash
+python3 "$SKILL/scripts/render_report.py" "$SKILL/examples/findings.example.json" -o /tmp/sample.html
+# /tmp/sample.html をブラウザで開く（完全オフライン）
+```
+
+---
+
+## 前提条件
+
+- **Alibaba Cloud CLI (`aliyun`)**: [インストール](https://www.alibabacloud.com/help/en/cli/quickly-start-using-alibaba-cloud-cli)。`aliyun configure --profile ro` で読み取り専用RAMユーザーのプロファイルを作成し、既定regionを設定しておく。
+- **OSSを収集する場合は `ossutil`**(任意): OSSのバケット/ACL/policy確認に使う。Block Public Accessはossutilでは取れないためOSS APIで確認。
+- **Python 3.9+**: 補助スクリプトは標準ライブラリのみ。追加インストール不要。
+- **権限**: 下記の読み取り専用RAM権限。
+
+### 推奨する読み取り専用RAM権限
+
+人間ではなく**評価専用のRAMユーザー/ロール**を用意し、最小権限の読み取りだけを与える。最も簡単なのはシステムポリシー **`ReadOnlyAccess`** の付与(全サービスの読み取り)。
+さらに絞るなら、対象サービスの `Aliyun*ReadOnlyAccess`(例: `AliyunECSReadOnlyAccess`, `AliyunVPCReadOnlyAccess`, `AliyunRDSReadOnlyAccess`, `AliyunOSSReadOnlyAccess`, `AliyunRAMReadOnlyAccess`, `AliyunActionTrailReadOnlyAccess`, `AliyunYundunSASReadOnlyAccess`(Security Center), `AliyunConfigReadOnlyAccess`, `AliyunResourceDirectoryReadOnlyAccess` 等)を組み合わせる。
+※ ポリシー名はpartition・時期で差があるため、付与前にRAMコンソール/API Explorerで正式名を確認すること。
+
+- 評価用ユーザーには**AccessKeyのみ**(コンソールログオン不要)、または短期STS/ロールを推奨。
+- root AccessKeyは使わない。
+- Resource Directory全体を評価するなら、**管理アカウントまたは委任管理アカウント**の読み取り権限が必要。
+
+---
+
+## マルチアカウント（Resource Directory / 资源目录）
+
+Resource Directoryが有効な環境では、Claudeは次を区別して評価する。
+
+- **管理アカウント vs メンバーアカウント**の視点。管理アカウントの常用は避けるべき。
+- **Control Policy(访问控制策略)**: 権限の上限(境界)。folderに付けると配下に継承。権限付与ではない。
+- **委任管理(delegated admin)**: ActionTrail / Cloud Config / Security Center をセキュリティ/監査アカウントへ委任しているか。
+- **集約**: ActionTrailのマルチアカウントtrail、Cloud Configのアカウントグループ(account group)による集約コンプライアンス。
+
+`collect_evidence.py --include-rd-members` でメンバー一覧・Configアカウントグループも収集する(管理/委任アカウントの権限が必要)。
+
+---
+
+## HTMLレポートの使い方
+
+`render_report.py` が生成するHTMLは**単一ファイル・完全オフライン**(外部CDN/フォント/解析/ネットワークを一切呼ばない)。ブラウザで開くだけ。
+
+- **ダッシュボード**: severity別・ステータス別の件数、**外部公開バナー**(最優先)、対応進捗。
+- **finding単位の入力**:
+  - **ステータス**: 未対応 / トリアージ中 / 対応中 / リスク受容 / 対応済み / 対象外。
+  - **コメント / 対応メモ**、**Owner上書き**。
+- **保存と共有**:
+  - 入力はブラウザの **localStorage に自動保存**(report id 単位)。
+  - **「レビュー状態を保存 (JSON)」**: ステータス・コメントをJSONで書き出し(チーム共有・Git管理・再取り込み用)。
+  - **「レビュー状態を読込 (JSON)」**: 保存したJSONを取り込み。
+  - **「注釈付きHTMLを保存」**: 現在の入力を埋め込んだ共有用HTMLを書き出し(メール添付等。受け取った人も編集可)。
+- **フィルタ/並び替え**: severity、pillar、ステータス、外部公開のみ、検索、並び替え(severity/ステータス/ID)。
+- **公開用マスク**: アカウントUID/AccessKey/IP/メールを表示上マスク。
+- **印刷 / PDF**: 印刷用CSSで操作UIを隠し、全findingを展開。
+
+### 機微情報の扱い（重要）
+
+- HTMLの**「公開用マスク」は表示上のマスク**であり、HTMLファイル内には元データが残る。
+- **真に秘匿して外部提出する場合は、`render_report.py --mask` で生成**する(埋め込み前にデータを実際に伏字化する)。
+- 証跡(`raw/`)・`findings.json` にはアカウントUID・AccessKey・IP・リソースID等が含まれ得る。保管・共有時に注意。
+- `raw/` 証跡・`findings.json`・未マスクHTMLは**バージョン管理(git)にコミットしない**。`.gitignore` で除外し、保管場所のアクセスを制限する。
+
+---
+
+## ファイル構成
+
+```
+alibaba-cloud-config-assessment/
+├── SKILL.md                     # Skill本体(Claudeへの指示・絶対ルール・評価フロー)
+├── README.md                    # このファイル(人間向け)
+├── references/
+│   ├── assessment-model.md      # 3観点×ドメインの評価軸(RAM/RD/監査/CSPM/KMS/ネットワーク)
+│   ├── external-exposure.md     # 外部公開ベクタ総点検(最優先)
+│   ├── cost-optimization.md     # コスト最適化の検出・影響・検証
+│   ├── evidence-commands.md     # 読み取り専用 aliyun/ossutil コマンド
+│   ├── finding-taxonomy.md      # finding ID/severity/confidence/アンチパターン
+│   ├── findings-schema.md       # findings.json スキーマ(評価→レンダラの契約)
+│   ├── report-template.md       # 日本語ナラティブ・テンプレートとマスキング規則
+│   └── source-map.md            # 公式ドキュメントのアンカー
+├── scripts/
+│   ├── collect_evidence.py      # 読み取り専用証跡コレクタ(--dry-run対応)
+│   ├── render_report.py         # findings.json → 対話型HTML(標準ライブラリのみ)
+│   └── selftest.py              # オフライン自己テスト
+└── examples/
+    └── findings.example.json    # サンプル(レンダラの動作確認用)
+```
+
+---
+
+## 安全性の保証
+
+- **読み取り専用**: コレクタは `Describe/List/Get/Query/Head` 以外のActionを拒否する(レジストリを起動時に検証)。ossutilは読み取りサブコマンドのみ。設定変更・削除は行わない。
+- **オフラインHTML**: レポートは外部リソースを一切読み込まない。`<meta>` の Content-Security-Policy でネットワーク送信も抑止。
+- **XSS安全**: finding文字列はJSONとして `<script type=application/json>` に埋め込み(`<`,`>`,`&` をエスケープ)、描画は `textContent` のみ。`innerHTML` は使わない。
+- **資格情報**: コレクタはCLIプロファイル経由で認証し、AccessKeyをコマンドラインに渡さず、ログにも出さない。
+
+### テスト
+
+```bash
+python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画・マスク・読み取り専用強制など)
+```
+
+---
+
+## トラブルシュート
+
+| 症状 | 対処 |
+| --- | --- |
+| `aliyun: command not found` | Alibaba Cloud CLIを導入し、`aliyun configure` でプロファイル作成。 |
+| `Forbidden.RAM` / `NoPermission` | 評価用RAMに読み取り権限が不足。`EVIDENCE-*` finding として扱われる(「問題なし」ではない)。 |
+| `InvalidRegionId` / エンドポイント解決失敗 | partition(中国/国際)とregionを確認。当該regionでサービス未提供の可能性。 |
+| OSSのBlock Public Accessが取れない | ossutilは非対応。OSS API `GetBucketPublicAccessBlock` で確認。 |
+| Action名が見つからない | CLIメタデータ未対応 or 名称差。API Explorer(`api.alibabacloud.com` / `api.aliyun.com`)で正式名を確認。 |
+| レポートのレビュー入力が消えた | localStorageはブラウザ/プロファイル単位。共有・恒久保存は「JSON保存」か「注釈付きHTML保存」を使う。 |
+
+---
+
+## 注記
+
+- 一部のAPI Action名は時期・partitionで差があるため、`references/evidence-commands.md` では未確認のものを `要API Explorer確認` と明記している。Claudeは確認できない事項を事実として断定しない。
+- 準拠フレーム(等保2.0/MLPS、CIS、PCI、ISO等)は対象組織の版・適用範囲に合わせて確認すること。
+- 公式ドキュメントのアンカーは `references/source-map.md`(Last reviewed 記載)。

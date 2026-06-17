@@ -1,0 +1,147 @@
+{
+  "schemaVersion": "1.0",
+  "report": {
+    "title": "Alibaba Cloud 設定評価レポート (サンプル)",
+    "generatedAt": "2026-06-17",
+    "partition": "international",
+    "scope": "resource-directory",
+    "assessmentType": "live",
+    "target": "RD: example-org (mgmt acct 1234567890123456)",
+    "regions": ["ap-southeast-1", "cn-hangzhou"],
+    "evidenceLocation": "./alicloud-evidence-20260617",
+    "expectedStateBasis": "社内標準 + CIS Alibaba Cloud Foundation Benchmark + 等保2.0(該当時)",
+    "constraints": "メンバーアカウント2件は権限不足で未評価 (EVIDENCE-001)",
+    "assessor": "Cloud Security"
+  },
+  "summary": {
+    "overview": "外部公開を最優先で点検した結果、Critical 2件 (OSS匿名書き込み、Redis公網0.0.0.0/0) と High 3件を検出。\nアイデンティティではroot AccessKeyの存在が最大の構造的リスク。コストではアイドルEIP/未アタッチディスクで月額削減余地あり。",
+    "topRisks": [
+      "OSSバケットの匿名書き込み (公網→誰でもread/write)",
+      "Redisが公網接続 + 0.0.0.0/0 ホワイトリスト + 免密",
+      "root アカウントに有効な AccessKey が存在"
+    ],
+    "immediateActions": [
+      "OSS: 該当バケットを private 化しアカウントレベル Block Public Access を有効化",
+      "Redis: 公網接続を無効化、ホワイトリストを特定IPへ、認証を有効化",
+      "root AccessKey を削除し、用途を RAM ロール/STS に移行"
+    ]
+  },
+  "findings": [
+    {
+      "id": "EXPOSURE-001", "severity": "Critical", "pillar": "security", "domain": "external-exposure",
+      "title": "OSSバケットが匿名書き込み可能 (public-read-write)",
+      "scope": "acct 1234567890123456 / oss://example-prod-assets",
+      "evidence": "ossutil stat oss://example-prod-assets → ACL=public-read-write; Block Public Access=未設定",
+      "current": "バケットACL=public-read-write、アカウント/バケットの Block Public Access 無効",
+      "expected": "ACL=private、アカウントレベルで Block Public Access 有効、匿名 bucket policy なし",
+      "gap": "匿名ユーザーがオブジェクトの読み取り・書き込み・削除が可能",
+      "risk": "情報漏えい、データ改ざん、暗号化型攻撃(ランサム)、マルウェア配布の踏み台化",
+      "remediation": "1) ACLをprivateへ 2) アカウントレベルBlock Public Accessを有効化 3) bucket policyの匿名Allowを削除 4) アクセスログ/バージョニング/SSEを確認",
+      "validation": "GetBucketAcl=private かつ GetBucketPublicAccessBlock.BlockPublicAccess=true",
+      "owner": "Platform/Storage", "confidence": "High",
+      "source": "OSS Block Public Access (公式)", "externalExposure": true,
+      "tags": ["oss", "anonymous-write"],
+      "references": [
+        {"label": "OSS Block Public Access", "url": "https://www.alibabacloud.com/help/en/oss/user-guide/block-public-access"}
+      ]
+    },
+    {
+      "id": "EXPOSURE-002", "severity": "Critical", "pillar": "security", "domain": "external-exposure",
+      "title": "Redis が公網接続 + 0.0.0.0/0 ホワイトリスト + 免密",
+      "scope": "acct 1234567890123456 / r-kvstore (cn-hangzhou)",
+      "current": "公網エンドポイント有効、ホワイトリスト=0.0.0.0/0、パスワード免除(免密)",
+      "expected": "内網接続のみ、ホワイトリスト=特定IP、認証必須",
+      "gap": "インターネット全域から認証なしでRedisに接続可能",
+      "risk": "全データの読み書き・削除、設定改ざん、データ破壊型攻撃",
+      "remediation": "公網接続を解放(無効化)、ホワイトリストを特定CIDRへ、パスワード/ACL認証を有効化",
+      "validation": "DescribeSecurityIps に 0.0.0.0/0 が無い、公網接続なし、認証有効",
+      "owner": "Platform/Data", "confidence": "High", "externalExposure": true,
+      "tags": ["redis", "0.0.0.0/0", "no-auth"]
+    },
+    {
+      "id": "EXPOSURE-003", "severity": "High", "pillar": "security", "domain": "external-exposure",
+      "title": "安全组が 0.0.0.0/0 で SSH(22) を全開放",
+      "scope": "acct 1234567890123456 / sg-xxxx (ap-southeast-1) → 8 instances",
+      "current": "SourceCidrIp=0.0.0.0/0, Port=22, Policy=Accept",
+      "expected": "22は踏み台/VPN/特定運用IPに限定",
+      "gap": "公網全域からSSH試行が可能",
+      "risk": "総当たり攻撃・初期侵入の入口",
+      "remediation": "0.0.0.0/0:22 ルールを削除し、踏み台または特定IPに限定。可能なら System Manager 相当でSSH不要化",
+      "validation": "DescribeSecurityGroupAttribute に 0.0.0.0/0:22 Accept が無い",
+      "owner": "Infra", "confidence": "High", "externalExposure": true
+    },
+    {
+      "id": "RAM-001", "severity": "High", "pillar": "security", "domain": "ram",
+      "title": "root アカウントに有効な AccessKey が存在",
+      "scope": "管理アカウント (root / 主账号)",
+      "current": "root AccessKey が1つ有効。最終使用日時から日常利用の疑い",
+      "expected": "root AccessKey は存在しない。管理操作はMFA付きRAM/ロールで実施",
+      "gap": "無制限権限の長期鍵が存在",
+      "risk": "漏えい時にアカウント全体を制御される。SCP/Control Policyも効かない",
+      "remediation": "root AccessKey を削除。必要な自動化は最小権限のRAMロール/STSへ移行。rootにMFA設定",
+      "validation": "rootにAccessKeyが無いこと(RAM/IMSで確認)",
+      "owner": "Cloud Security", "confidence": "Medium", "externalExposure": false
+    },
+    {
+      "id": "CP-001", "severity": "High", "pillar": "security", "domain": "control-policy",
+      "title": "Control Policy 未有効でメンバーアカウントに予防ガードレールがない",
+      "scope": "Resource Directory 全体",
+      "current": "Control Policy 機能が未有効",
+      "expected": "未承認regionの利用や監査サービス(ActionTrail/Config/Security Center)の無効化、public化を防ぐControl Policyを段階適用",
+      "gap": "メンバーアカウントが監査無効化やpublic化を実施できる",
+      "risk": "統制のすり抜け・監査証跡の欠落",
+      "remediation": "検証folderで段階適用→本番folderへ。監査サービス無効化・public化・未承認regionをdeny",
+      "validation": "ListControlPolicies に対象ポリシーがあり、folderへattach済み",
+      "owner": "Cloud Platform", "confidence": "High", "externalExposure": false
+    },
+    {
+      "id": "AUDIT-001", "severity": "High", "pillar": "security", "domain": "audit",
+      "title": "ActionTrail のマルチアカウントtrailが未構成",
+      "scope": "Resource Directory 全体",
+      "current": "各アカウント個別のtrailのみ。中央集約trailなし",
+      "expected": "管理/委任アカウントでマルチアカウントtrailを構成し、全メンバーのイベントを中央SLS/OSSへ集約",
+      "gap": "メンバーアカウントの操作監査が分散し、横断調査が困難",
+      "risk": "インシデント時の追跡性低下・監査不備",
+      "remediation": "マルチアカウントtrailを作成し、配信先(SLS/OSS)を保護(改変防止・暗号化)",
+      "validation": "DescribeTrails にマルチアカウントtrailがあり Status=有効",
+      "owner": "Security/Audit", "confidence": "High", "externalExposure": false
+    },
+    {
+      "id": "COST-001", "severity": "Medium", "pillar": "cost", "domain": "cost",
+      "title": "アイドルEIP 12個 + 未アタッチディスク 9本",
+      "scope": "ap-southeast-1, cn-hangzhou",
+      "current": "未関連付けEIP 12、Status=Available ディスク 9",
+      "expected": "未使用リソースは解放、またはタグ付けで保持理由を明記",
+      "gap": "使用していないリソースに継続課金",
+      "risk": "コストの無駄(可用性影響は低)",
+      "remediation": "owner確認の上、未使用EIPを解放、ディスクはスナップショット後に削除。固定IP依存(FW/DNS/ライセンス)に注意",
+      "validation": "DescribeEipAddresses で InUse 以外が解消、Available ディスクが解消",
+      "owner": "FinOps", "confidence": "Medium", "externalExposure": false,
+      "estimatedSavings": "¥約45,000/月 (要BSS裏取り)"
+    },
+    {
+      "id": "KMS-001", "severity": "Medium", "pillar": "security", "domain": "kms",
+      "title": "CMK の自動ローテーション未設定",
+      "scope": "kms (ap-southeast-1)",
+      "current": "主要CMKで自動ローテーション無効",
+      "expected": "用途に応じた自動ローテーション(非破壊。旧バージョンは復号用に保持)",
+      "gap": "鍵の長期固定",
+      "risk": "鍵侵害時の影響期間が長期化",
+      "remediation": "対象CMKに自動ローテーションを設定",
+      "validation": "GetKeyRotationStatus が有効",
+      "owner": "Security", "confidence": "Medium", "externalExposure": false
+    },
+    {
+      "id": "EVIDENCE-001", "severity": "Medium", "pillar": "best-practice", "domain": "evidence",
+      "title": "メンバーアカウント2件が権限不足で未評価",
+      "scope": "RD members: acct ...7788, acct ...9900",
+      "current": "評価用RAMに当該アカウントの読み取り権限がなく Forbidden.RAM",
+      "expected": "全メンバーを評価できる委任管理または各アカウントの読み取り権限",
+      "gap": "未評価範囲が残る(外部公開・監査の見落としリスク)",
+      "risk": "評価の網羅性が担保できない",
+      "remediation": "委任管理アカウントの読み取り権限、または各メンバーに評価用ロールを展開して再評価",
+      "validation": "対象2アカウントの収集が成功する",
+      "owner": "Cloud Platform", "confidence": "High", "externalExposure": false
+    }
+  ]
+}

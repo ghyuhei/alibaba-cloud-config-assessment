@@ -1,0 +1,21 @@
+# Generated assessment artifacts — never commit (may contain sensitive cloud data)
+__pycache__/
+*.pyc
+*.pyo
+
+# Evidence collected from real accounts
+*-evidence-*/
+alicloud-evidence*/
+raw/
+
+# Generated reports / review state (root-level; examples/ is intentionally tracked)
+/findings.json
+/*.html
+*.review.json
+*.annotated.html
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,192 @@
+# Evidence Commands（読み取り専用）
+
+すべて**読み取り専用**で使う。実行前に対象profile・アカウント(UID)・partition・region・出力先をユーザーに確認する。
+`aliyun` CLIは `--profile` でプロファイルを、API引数 `--RegionId <region>` でregionを指定する(CLIオプション `--region` でも既定RegionIdを設定できる)。
+出力はAPIのJSONがそのまま返る。
+
+> **重要(ハルシネーション防止)**: 以下のうち「確認済」はこのSkill作成時に公式ドキュメントで確認したAction名。`要確認` は未確認のため、実行前に必ず **OpenAPI Portal / API Explorer**(`https://api.alibabacloud.com/` 中国は `https://api.aliyun.com/`)で正式なAction名・パラメータを確認すること。確認できないものは finding に `要API Explorer確認` と明記し、事実として断定しない。
+>
+> **読み取り専用の判定**: Action名の接頭辞が `Describe` / `List` / `Get` / `Query` / `Head` のものだけを使う。`Create`/`Delete`/`Modify`/`Set`/`Update`/`Put`/`Add`/`Remove`/`Attach`/`Detach`/`Authorize`/`Revoke`/`Enable`/`Disable`/`Start`/`Stop`/`Reset` 等は実行しない。
+
+## 0. Preflight
+
+```bash
+aliyun version                                   # CLIバージョン(機能差の証跡)
+aliyun configure list                            # プロファイル一覧(機微値は表示しない方針で)
+aliyun sts GetCallerIdentity                     # 実行中のアカウントUID/ARN/プリンシパル(確認済: STS)
+aliyun ecs DescribeRegions --RegionId cn-hangzhou  # 利用可能region(確認済: ECS)
+```
+
+確認:
+
+- 実行プリンシパルが「読み取り専用RAMユーザー/ロール」か。権限は `Aliyun*ReadOnlyAccess` 系 + 必要に応じ監査系read権限。
+- partition(中国/国際)とアカウントUID。中国サイトと国際サイトはアカウントが別。
+- `Forbidden.RAM` / `NoPermission` は「設定なし」ではなく「この権限主体では見えない」可能性として扱う(`EVIDENCE-*`)。
+
+## 1. RAM / アイデンティティ（グローバル）
+
+> 注: 新しいアイデンティティ系Actionは RAM(`ram`, 2015-05-01)と IMS(`ims`, 2019-08-15)に分かれる場合がある。`ram` を主に使い、見つからないものは `ims` とAPI Explorerで確認する。
+
+```bash
+aliyun ram ListUsers                             # 確認済(RAM)
+aliyun ram GetUser --UserName <name>             # 確認済
+aliyun ram ListAccessKeys --UserName <name>      # 確認済: AK一覧(作成日/状態)
+aliyun ram ListGroups                            # 確認済
+aliyun ram ListPoliciesForUser --UserName <name> # 確認済
+aliyun ram ListPolicies --PolicyType System      # 確認済(System/Custom)
+aliyun ram GetPolicy --PolicyType Custom --PolicyName <name>   # 確認済
+aliyun ram GetPasswordPolicy                     # 確認済
+aliyun ram GetSecurityPreference                 # 要確認(ims の可能性)
+aliyun ram GetAccountSummary                     # 要確認(アカウント全体のRAM統計)
+# AKの最終使用日時 / MFAデバイス一覧 / root AK有無 → 要API Explorer確認(ims 系の可能性)
+```
+
+読み解き:
+
+- **root(主账号)のAccessKey有無**は最重要。RAMのユーザー一覧には現れない(rootは別)。コンソールのセキュリティ設定/IMS APIで確認し、取得不能なら `EVIDENCE-RAM-*`。
+- システムポリシー `AdministratorAccess` / `Aliyun*FullAccess` の付与先(ユーザー/グループ/ロール)を集計する。
+- AKの作成日・最終使用で「長期未ローテーション」「未使用」を判定する。
+
+## 2. Resource Directory / Control Policy（グローバル, product `resourcemanager`）
+
+```bash
+aliyun resourcemanager GetResourceDirectory                       # 確認済: RD有無/管理アカウント
+aliyun resourcemanager ListAccounts                               # 確認済: 全メンバー
+aliyun resourcemanager ListFoldersForParent --ParentFolderId <r-id>  # 確認済: folder階層(rootから再帰)
+aliyun resourcemanager GetFolder --FolderId <fd-id>               # 確認済
+aliyun resourcemanager ListControlPolicies --PolicyType Custom    # 確認済(System/Custom)
+aliyun resourcemanager GetControlPolicy --PolicyId <cp-id>        # 要確認
+aliyun resourcemanager ListControlPolicyAttachmentsForTarget --TargetId <id>  # 要確認
+# 委任管理一覧(ListDelegatedAdministrators 相当) → 要API Explorer確認
+```
+
+読み解き:
+
+- **Control Policyは権限を付与しない**(上限=境界)。`Allow` だけを見て権限ありと判断しない。
+- folder付与のControl Policyは配下に継承される。継承込みで有効上限を評価する。
+- 管理アカウントにはControl Policyが効かない前提で抜け道を見る。
+
+## 3. ネットワーク露出（regionごと, product `ecs`/`vpc`/`slb`/`alb`/`nlb`/`eipanycast`）
+
+```bash
+# 安全组
+aliyun ecs DescribeSecurityGroups --RegionId <r>                              # 確認済
+aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId <sg-id> --RegionId <r>  # 確認済: Permissions(ルール)
+# 公網IP / EIP
+aliyun ecs DescribeInstances --RegionId <r>                                   # 確認済: PublicIpAddress等
+aliyun vpc DescribeEipAddresses --RegionId <r>                                # 確認済(EIPはVPC product)
+# ロードバランサ
+aliyun slb DescribeLoadBalancers --RegionId <r>                               # 確認済: AddressType(internet/intranet)
+aliyun alb ListLoadBalancers --RegionId <r>                                   # 確認済(ALB)
+aliyun nlb ListLoadBalancers --RegionId <r>                                   # 要確認(NLB)
+# VPC構造
+aliyun vpc DescribeVpcs --RegionId <r>                                        # 確認済
+aliyun vpc DescribeVSwitches --RegionId <r>                                   # 確認済
+aliyun vpc DescribeNatGateways --RegionId <r>                                 # 確認済
+```
+
+読み解き:
+
+- 安全组ルールの `SourceCidrIp = 0.0.0.0/0`(IPv6は `Ipv6SourceCidrIp = ::/0`)+ `Policy = Accept` を機微ポートと突き合わせる(`external-exposure.md`)。
+- `DescribeEipAddresses` はEIP product上はVPC(`vpc`)で取得する(旧 `ecs DescribeEipAddresses` は非推奨)。
+- LBは `AddressType = internet` を抽出し、リスナ/バックエンドの公開内容を確認する。
+
+## 4. データベース・ストレージ
+
+```bash
+# RDS
+aliyun rds DescribeDBInstances --RegionId <r>                                 # 確認済
+aliyun rds DescribeDBInstanceIPArrayList --DBInstanceId <id>                  # 確認済: ホワイトリスト(0.0.0.0/0検出)
+aliyun rds DescribeDBInstanceNetInfo --DBInstanceId <id>                      # 要確認: 公網/内網エンドポイント
+aliyun rds DescribeDBInstanceSSL --DBInstanceId <id>                          # 要確認
+aliyun rds DescribeDBInstanceTDE --DBInstanceId <id>                          # 要確認
+# Redis / Tair
+aliyun r-kvstore DescribeInstances --RegionId <r>                             # 確認済
+aliyun r-kvstore DescribeSecurityIps --InstanceId <id>                        # 要確認: ホワイトリスト
+aliyun r-kvstore DescribeDBInstanceNetInfo --InstanceId <id>                  # 要確認: 公網接続
+# KMS
+aliyun kms ListKeys --RegionId <r>                                            # 確認済
+aliyun kms DescribeKey --KeyId <id> --RegionId <r>                            # 確認済
+aliyun kms GetKeyRotationStatus --KeyId <id> --RegionId <r>                   # 要確認: ローテーション
+```
+
+### OSS（ossutil / OSS API。RPCの Describe/List とは別系統）
+
+OSSは `aliyun <product>` のRPC形式ではなく、`ossutil`(推奨)またはOSS REST/SDKで確認する。**いずれも読み取り専用コマンドだけ使う。**
+
+```bash
+ossutil ls                                          # バケット一覧(確認済)
+ossutil stat oss://<bucket>                         # バケットメタデータ(ACL含む。確認済: stat)
+ossutil bucket-policy --method get oss://<bucket>   # bucket policy取得(確認済: --method get)
+ossutil bucket-encryption --method get oss://<bucket>  # 要確認: SSE
+ossutil logging --method get oss://<bucket>         # 要確認: アクセスログ
+# Block Public Access(公共访问拦截)は ossutil で取得不可。
+#   → OSS API GetBucketPublicAccessBlock (GET /?publicAccessBlock) または SDK / コンソールで確認(確認済: ossutil非対応)
+```
+
+読み解き:
+
+- ACL `public-read` / `public-read-write` を最優先で抽出する。`public-read-write` は匿名書き込み可で常にCritical。
+- BPAはossutilで取れないため、OSS APIまたはコンソールで確認し、取得不能なら `EVIDENCE-EXPOSURE-*`。
+- **2025-10-13以降の新規バケットはBPA既定有効・ACL既定private**。作成日と突き合わせ、古いバケットを重点確認。
+
+## 5. 監査・検知・コンプライアンス
+
+```bash
+# ActionTrail
+aliyun actiontrail DescribeTrails                          # 確認済: trail一覧/Status/HomeRegion/配信先
+# Cloud Config (config-2020-09-07)
+aliyun config ListConfigRules                              # 確認済
+aliyun config GetConfigRule --ConfigRuleId <id>            # 要確認
+aliyun config ListAggregators                              # 確認済: アカウントグループ(マルチアカウント)
+aliyun config GetAggregateConfigRuleSummaryByRiskLevel --AggregatorId <id>  # 確認済
+aliyun config ListCompliancePacks                          # 要確認: コンプライアンスパック(等保2.0/CIS)
+# Security Center (sas) — Action名は要API Explorer確認
+#   設定検査(云平台配置检查)/ベースライン/脆弱性/アラートの取得APIは product 'sas'。
+#   例: DescribeCheckWarningSummary / DescribeFieldStatistics 等は 要API Explorer確認
+```
+
+読み解き:
+
+- ActionTrailは `Status` が有効か、全regionとグローバルイベントを捕捉するか、RDではマルチアカウントtrailで中央集約されているかを見る。
+- Cloud Configはアカウントグループ(`ListAggregators`)で多アカウント集約評価しているか、コンプライアンスパックの非準拠が運用されているかを見る。
+
+## 6. コスト（読み取り専用, product `bssopenapi` / `cms`）
+
+```bash
+aliyun bssopenapi QueryBillOverview --BillingCycle <YYYY-MM>     # 要確認: 請求概要
+aliyun bssopenapi DescribeInstanceBill --BillingCycle <YYYY-MM>  # 確認済(BSS OpenAPI)
+aliyun bssopenapi QueryAccountBalance                            # 要確認: 残高
+aliyun cms DescribeMetricList --Namespace acs_ecs_dashboard --MetricName CPUUtilization  # 要確認: 使用率(ライトサイジング根拠)
+```
+
+> BSS OpenAPIのエンドポイントはpartitionで異なる(中国/国際)。エンドポイント・Action名はAPI Explorerで確認する。
+
+## エンドポイント / partition の注意
+
+- 中国サイト: region `cn-hangzhou` 等、コンソール `aliyun.com`、API Explorer `api.aliyun.com`。
+- 国際サイト: region `ap-southeast-1`(シンガポール)等、コンソール `alibabacloud.com`、API Explorer `api.alibabacloud.com`。
+- グローバル系(RAM/Resource Directory/ActionTrailの一部)はregion非依存だが、CLIがregion指定を要求する場合は代表regionを渡す。
+- 同じActionでもpartitionで可用性が違うことがある。「未提供」と「未有効」を区別する。
+
+## ページング（網羅性）
+
+Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は `PageSize`/`MaxResults` を上限付近(<=100)に上げて取得するが、**1ページ分の上限スナップショット**である。
+
+- 100件を超えるリソース型(安全组、ECS、ディスク等)は**全件取得できていない可能性**がある。
+- 全件が必要なときは、`PageNumber` を増やす / `NextToken`・`Marker` をたどる、または **Cloud Config / Resource Center(资源中心)** の集約一覧と突き合わせる。
+- 取得が打ち切られた範囲は「評価済み」と扱わず、`EVIDENCE-*` finding にして網羅性を明示する。
+- 安全组ルール展開(`DescribeSecurityGroupAttribute`)は先頭ページの安全组 + `--max-sg-attributes` 件まで。
+
+## 失敗時の扱い
+
+- `Forbidden.RAM` / `NoPermission` / `Forbidden`: 権限不足。必要な読み取りポリシー/アカウントを明記し `EVIDENCE-*`。「問題なし」と読み替えない。
+- `InvalidRegionId` / エンドポイント解決失敗: region/partition違い、または当該regionでサービス未提供。
+- `<Action> not found` / `unknown` : CLIメタデータ未対応 or Action名違い → API Explorerで正名確認。CLIバージョンを証跡化。
+- `EntityNotExist.*` / `ResourceNotFound`: サービス未有効 or ID違い。未有効と未提供を分ける。
+
+評価不能の扱い:
+
+- root AK有無が確認できない → RAM評価を完了扱いにせず `EVIDENCE-RAM-*`。
+- 安全组ルール / bucket ACL / BPA が取得できない → 外部公開評価を暫定扱いにし `EVIDENCE-EXPOSURE-*`。
+- マルチアカウントで管理アカウント権限がない → RD/Control Policy/集約評価を暫定扱いにする。

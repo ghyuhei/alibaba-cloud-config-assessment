@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""Render an Alibaba Cloud assessment ``findings.json`` into a single,
+self-contained, fully-offline, interactive HTML report.
+
+Design guarantees (reviewed for an enterprise security artifact):
+  * Standard library only. No third-party install.
+  * The output HTML loads ZERO external resources (no CDN, fonts, images,
+    analytics, or network calls). It works from ``file://`` and air-gapped hosts.
+  * All finding data is embedded as JSON inside a ``<script type=application/json>``
+    block with ``<``, ``>``, ``&`` escaped to unicode, so data can never break out
+    of the script element (XSS-safe). The page renders every data string via
+    ``textContent`` (never ``innerHTML``).
+  * Each finding gets an editable status + comment + owner. Edits autosave to
+    ``localStorage`` (keyed by a stable report id), can be exported/imported as
+    JSON, and can be baked into a shareable annotated HTML copy.
+  * ``--mask`` produces a truly redacted report (data masked before embedding).
+    The in-browser "公開用マスク" toggle is presentational only.
+
+Usage:
+    python3 render_report.py findings.json -o report.html
+    python3 render_report.py findings.json --mask -o report.public.html
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import html
+import json
+import pathlib
+import re
+import sys
+from typing import Any
+
+SCHEMA_VERSION = "1.0"
+SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
+_SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}
+
+_AK_RE = re.compile(r"LTAI[0-9A-Za-z]{6,}")
+_UID_RE = re.compile(r"\b\d{16,20}\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def mask_value(text: str) -> str:
+    text = _AK_RE.sub(lambda m: m.group(0)[:4] + "****", text)
+    text = _UID_RE.sub(lambda m: m.group(0)[:4] + "****" + m.group(0)[-4:], text)
+    text = _IPV4_RE.sub("x.x.x.x", text)
+    text = _EMAIL_RE.sub("****@****", text)
+    return text
+
+
+def mask_data(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return mask_value(obj)
+    if isinstance(obj, list):
+        return [mask_data(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: mask_data(v) for k, v in obj.items()}
+    return obj
+
+
+def escape_for_script(json_text: str) -> str:
+    """Make JSON safe to embed inside an HTML <script> element."""
+    return (
+        json_text.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
+    warnings: list[str] = []
+    if not isinstance(data, dict):
+        raise SystemExit("findings.json のトップレベルはオブジェクトである必要があります。")
+
+    findings = data.get("findings")
+    if findings is None:
+        warnings.append("'findings' がありません。空として扱います。")
+        findings = []
+    if not isinstance(findings, list):
+        raise SystemExit("'findings' は配列である必要があります。")
+
+    report = data.get("report")
+    if not isinstance(report, dict):
+        report = {}
+    report.setdefault("title", "Alibaba Cloud 設定評価レポート")
+    report.setdefault("generatedAt", dt.date.today().isoformat())
+
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+
+    seen_ids: set[str] = set()
+    norm_findings: list[dict[str, Any]] = []
+    for idx, finding in enumerate(findings):
+        if not isinstance(finding, dict):
+            warnings.append(f"findings[{idx}] はオブジェクトではないためスキップしました。")
+            continue
+        fid = str(finding.get("id") or f"F-{idx + 1:03d}")
+        if fid in seen_ids:
+            warnings.append(f"finding id が重複しています: {fid}（レビュー状態のキーが衝突します。修正推奨）")
+        seen_ids.add(fid)
+        finding["id"] = fid
+
+        sev_raw = str(finding.get("severity") or "Info")
+        sev = _SEV_LOOKUP.get(sev_raw.lower())
+        if sev is None:
+            warnings.append(f"{fid}: 未知の severity '{sev_raw}' を Info として扱います。")
+            sev = "Info"
+        finding["severity"] = sev
+
+        finding["title"] = str(finding.get("title") or "(untitled)")
+        if isinstance(finding.get("pillar"), str):
+            finding["pillar"] = finding["pillar"].strip().lower()
+        norm_findings.append(finding)
+
+    out = {
+        "schemaVersion": data.get("schemaVersion", SCHEMA_VERSION),
+        "report": report,
+        "summary": summary,
+        "findings": norm_findings,
+    }
+    return out, warnings
+
+
+def compute_report_id(data: dict[str, Any]) -> str:
+    report = data["report"]
+    seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target','')}|{len(data['findings'])}"
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+
+def build_html(data: dict[str, Any], mask_default: bool) -> str:
+    data = dict(data)
+    data["__reportId"] = compute_report_id(data)
+    data["__maskDefault"] = bool(mask_default)
+    data["__renderedAt"] = dt.datetime.now().isoformat(timespec="seconds")
+
+    payload = escape_for_script(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    title = html.escape(str(data["report"].get("title")))
+    return _TEMPLATE.replace("__TITLE__", title).replace("__REPORT_DATA__", payload)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Render findings.json into an interactive HTML report.")
+    p.add_argument("findings", help="Path to findings.json")
+    p.add_argument("-o", "--output", help="Output HTML path (default: alongside input).")
+    p.add_argument("--mask", action="store_true",
+                   help="Redact sensitive values (UID/AccessKey/IP/email) before embedding.")
+    p.add_argument("--title", help="Override the report title.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    src = pathlib.Path(args.findings).expanduser()
+    if not src.is_file():
+        raise SystemExit(f"入力が見つかりません: {src}")
+    try:
+        raw = json.loads(src.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"JSON解析に失敗しました: {exc}")
+
+    data, warnings = normalize(raw)
+    if args.title:
+        data["report"]["title"] = args.title
+    if args.mask:
+        masked_report = mask_data(data["report"])
+        masked_summary = mask_data(data["summary"])
+        masked_findings = mask_data(data["findings"])
+        data = {**data, "report": masked_report, "summary": masked_summary, "findings": masked_findings}
+
+    out_path = pathlib.Path(args.output).expanduser() if args.output else src.with_suffix(".html")
+    out_path.write_text(build_html(data, mask_default=args.mask), encoding="utf-8")
+
+    for w in warnings:
+        print(f"[warn] {w}", file=sys.stderr)
+    print(f"HTMLレポートを生成しました: {out_path} （finding {len(data['findings'])}件）")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Single-file template. Tokens __TITLE__ and __REPORT_DATA__ are substituted.
+# The main <script> intentionally avoids the literal closing-tag sequence.
+# ---------------------------------------------------------------------------
+_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>__TITLE__</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --panel:#fff; --ink:#1f2530; --muted:#5b6573; --line:#e2e6ec;
+    --crit:#b3001b; --crit-bg:#fdecee; --high:#c2410c; --high-bg:#fff1e6;
+    --med:#b45309; --med-bg:#fef6e7; --low:#1d4ed8; --low-bg:#eaf0ff;
+    --info:#475569; --info-bg:#eef2f6; --accent:#0b5fff; --exposure:#7c1d6f; --exposure-bg:#fbe9f6;
+    --ok:#15803d; --ok-bg:#e9f6ee;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Hiragino Kaku Gothic ProN","Yu Gothic UI",Meiryo,sans-serif;
+    line-height:1.5;font-size:14px}
+  a{color:var(--accent)}
+  header{background:var(--panel);border-bottom:1px solid var(--line);padding:16px 20px;position:sticky;top:0;z-index:20}
+  h1{font-size:18px;margin:0 0 4px}
+  .meta{color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:4px}
+  .wrap{max-width:1100px;margin:0 auto;padding:16px 20px}
+  .toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+  button,select,input[type=search]{font:inherit;border:1px solid var(--line);background:#fff;color:var(--ink);
+    border-radius:8px;padding:6px 10px;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:8px 0 4px}
+  .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .tile .n{font-size:22px;font-weight:700}
+  .tile .l{font-size:12px;color:var(--muted)}
+  .tile.sev-Critical{border-left:4px solid var(--crit)} .tile.sev-High{border-left:4px solid var(--high)}
+  .tile.sev-Medium{border-left:4px solid var(--med)} .tile.sev-Low{border-left:4px solid var(--low)}
+  .tile.sev-Info{border-left:4px solid var(--info)}
+  .progress-label{font-size:12px;color:var(--muted);margin-bottom:6px}
+  .progress{display:flex;height:14px;border-radius:7px;overflow:hidden;border:1px solid var(--line);background:#edf0f3}
+  .progress span{display:block;height:100%}
+  .seg-open{background:var(--crit)} .seg-triage{background:var(--med)} .seg-prog{background:var(--low)}
+  .seg-accept{background:#8b5cf6} .seg-done{background:var(--ok)} .seg-na{background:#cbd5e1}
+  .banner{background:var(--exposure-bg);border:1px solid #efc8e6;border-left:5px solid var(--exposure);
+    border-radius:10px;padding:12px 14px;margin:10px 0}
+  .banner b{color:var(--exposure)}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0}
+  .panel h2{font-size:14px;margin:0 0 8px}
+  .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px;background:#fff;cursor:pointer;user-select:none}
+  .chip[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+  .chip.sev-Critical[aria-pressed=true]{background:var(--crit);border-color:var(--crit)}
+  .chip.sev-High[aria-pressed=true]{background:var(--high);border-color:var(--high)}
+  .chip.sev-Medium[aria-pressed=true]{background:var(--med);border-color:var(--med)}
+  .chip.sev-Low[aria-pressed=true]{background:var(--low);border-color:var(--low)}
+  .chip.sev-Info[aria-pressed=true]{background:var(--info);border-color:var(--info)}
+  .count{color:var(--muted);font-size:12px;margin-left:auto}
+  .finding{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin:10px 0;overflow:hidden}
+  .finding.is-resolved{opacity:.62}
+  .fhead{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-left:5px solid var(--info)}
+  .finding.sev-Critical .fhead{border-left-color:var(--crit)} .finding.sev-High .fhead{border-left-color:var(--high)}
+  .finding.sev-Medium .fhead{border-left-color:var(--med)} .finding.sev-Low .fhead{border-left-color:var(--low)}
+  .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;white-space:nowrap}
+  .badge.sev-Critical{background:var(--crit-bg);color:var(--crit)} .badge.sev-High{background:var(--high-bg);color:var(--high)}
+  .badge.sev-Medium{background:var(--med-bg);color:var(--med)} .badge.sev-Low{background:var(--low-bg);color:var(--low)}
+  .badge.sev-Info{background:var(--info-bg);color:var(--info)}
+  .ftitle{font-weight:600}
+  .fid{color:var(--muted);font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+  .tag{font-size:11px;color:var(--muted);background:#f0f2f5;border-radius:6px;padding:1px 7px}
+  .tag.exposure{background:var(--exposure-bg);color:var(--exposure);font-weight:700}
+  .fbody{padding:0 14px 12px 19px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 18px}
+  .kv{padding:6px 0;border-top:1px dashed var(--line)}
+  .kv .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
+  .kv .v{white-space:pre-wrap;word-break:break-word}
+  .review{display:grid;grid-template-columns:180px 1fr;gap:10px;align-items:start;
+    background:#fafbfc;border-top:1px solid var(--line);padding:12px 14px 12px 19px}
+  .review label{font-size:11px;color:var(--muted);display:block;margin-bottom:3px}
+  .review textarea{width:100%;min-height:46px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:inherit;resize:vertical}
+  .review select,.review input{width:100%}
+  .st{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;margin-top:4px}
+  .st-open{background:var(--crit-bg);color:var(--crit)} .st-triage{background:var(--med-bg);color:var(--med)}
+  .st-prog{background:var(--low-bg);color:var(--low)} .st-accept{background:#f3e8ff;color:#6b21a8}
+  .st-done{background:var(--ok-bg);color:var(--ok)} .st-na{background:#eceff3;color:var(--muted)}
+  .empty{color:var(--muted);text-align:center;padding:30px}
+  footer{color:var(--muted);font-size:11px;padding:18px 20px;max-width:1100px;margin:0 auto}
+  .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;
+    padding:8px 14px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:50}
+  .toast.show{opacity:.95}
+  .maskon header,.maskon .finding{outline:0}
+  .maskon #maskBtn{background:var(--exposure);color:#fff;border-color:var(--exposure)}
+  @media print{
+    header{position:static} .toolbar,.filters,#filterPanel,.review select,.review input,#maskBtn{display:none!important}
+    .fbody,.review{display:block!important}
+    .finding{break-inside:avoid;border-color:#bbb} body{background:#fff}
+    .review textarea{border:none;min-height:0}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="hTitle">__TITLE__</h1>
+  <div class="meta" id="hMeta"></div>
+  <div class="toolbar">
+    <button id="maskBtn" title="表示上のマスク。真の秘匿は --mask 生成を使用">公開用マスク: OFF</button>
+    <button id="expandBtn">全展開/折りたたみ</button>
+    <button id="exportJson" class="primary">レビュー状態を保存 (JSON)</button>
+    <button id="importBtn">レビュー状態を読込 (JSON)</button>
+    <button id="exportHtml">注釈付きHTMLを保存</button>
+    <button id="printBtn">印刷 / PDF</button>
+    <input type="file" id="importFile" accept="application/json,.json" hidden>
+  </div>
+</header>
+
+<div class="wrap">
+  <div id="exposureBanner"></div>
+  <div class="tiles" id="tiles"></div>
+  <div class="panel" id="progressPanel" hidden></div>
+  <div class="panel" id="summaryPanel" hidden><h2>エグゼクティブサマリ</h2><div id="summaryBody"></div></div>
+
+  <div class="panel" id="filterPanel">
+    <div class="filters">
+      <div class="chips" id="sevChips"></div>
+      <select id="pillarSel"><option value="">全Pillar</option></select>
+      <select id="statusSel"><option value="">全ステータス</option></select>
+      <label class="chip"><input type="checkbox" id="expoOnly"> 外部公開のみ</label>
+      <select id="sortSel">
+        <option value="sev">並び: Severity</option>
+        <option value="status">並び: ステータス(未対応優先)</option>
+        <option value="id">並び: ID</option>
+      </select>
+      <input type="search" id="search" placeholder="検索 (ID/タイトル/内容)">
+      <span class="count" id="count"></span>
+    </div>
+  </div>
+
+  <main id="findings"></main>
+</div>
+
+<footer>
+  完全オフライン・単一ファイル。外部リソースを一切読み込みません。レビュー入力はこのブラウザの localStorage
+  (report id 単位) に自動保存されます。共有時は「注釈付きHTMLを保存」または「レビュー状態を保存(JSON)」を使ってください。
+  「公開用マスク」は<strong>表示上</strong>のマスクです。元データはファイル内に残るため、真に秘匿する場合は
+  <code>render_report.py --mask</code> で再生成してください。
+</footer>
+<div class="toast" id="toast"></div>
+
+<script type="application/json" id="report-data">__REPORT_DATA__</script>
+<script>
+(function(){
+  "use strict";
+  var DATA;
+  try { DATA = JSON.parse(document.getElementById("report-data").textContent); }
+  catch(e){ document.body.textContent = "レポートデータの読み込みに失敗しました: " + e; return; }
+
+  var REPORT_ID = DATA.__reportId || "r";
+  var STORAGE_KEY = "alicloud-assess::" + REPORT_ID;
+  var SEV = ["Critical","High","Medium","Low","Info"];
+  var SEV_RANK = {Critical:0,High:1,Medium:2,Low:3,Info:4};
+  var STATUSES = ["未対応","トリアージ中","対応中","リスク受容","対応済み","対象外"];
+  var STATUS_CLASS = {"未対応":"st-open","トリアージ中":"st-triage","対応中":"st-prog","リスク受容":"st-accept","対応済み":"st-done","対象外":"st-na"};
+  var STATUS_RANK = {"未対応":0,"トリアージ中":1,"対応中":2,"リスク受容":3,"対象外":4,"対応済み":5};
+  var findings = Array.isArray(DATA.findings) ? DATA.findings : [];
+  var masking = DATA.__maskDefault === true;
+  var collapsed = false;
+
+  function $(id){ return document.getElementById(id); }
+  function ce(tag,cls){ var e=document.createElement(tag); if(cls)e.className=cls; return e; }
+  function maskText(t){
+    if(!masking || t==null) return t;
+    return String(t)
+      .replace(/LTAI[0-9A-Za-z]{6,}/g,function(m){return m.slice(0,4)+"****";})
+      .replace(/\b\d{16,20}\b/g,function(m){return m.slice(0,4)+"****"+m.slice(-4);})
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,"x.x.x.x")
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"****@****");
+  }
+  function setText(el,t){ el.textContent = maskText(t==null?"":String(t)); return el; }
+
+  // ---- review state -------------------------------------------------------
+  var state = {};
+  (function load(){
+    var initEl = document.getElementById("initial-review-state");
+    if(initEl){ try{ Object.assign(state, JSON.parse(initEl.textContent)||{}); }catch(e){} }
+    try{ var ls=localStorage.getItem(STORAGE_KEY); if(ls) Object.assign(state, JSON.parse(ls)||{}); }catch(e){}
+  })();
+  function entry(id){
+    if(!state[id]) state[id] = {status:"未対応",comment:"",reviewOwner:""};
+    if(state[id].status==null) state[id].status="未対応";
+    return state[id];
+  }
+  var storageWarned=false;
+  function saveState(){ try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }catch(e){ if(!storageWarned){ storageWarned=true; toast("注意: ブラウザ保存に失敗しました(容量/権限)。JSON保存をご利用ください"); } } }
+
+  // ---- filter state -------------------------------------------------------
+  var filter = {sev:new Set(SEV), pillar:"", status:"", expo:false, q:"", sort:"sev"};
+
+  // ---- dashboard ----------------------------------------------------------
+  function sevCounts(){ var c={Critical:0,High:0,Medium:0,Low:0,Info:0}; findings.forEach(function(f){ c[f.severity]++; }); return c; }
+  function statusCounts(){ var c={}; STATUSES.forEach(function(s){c[s]=0;}); findings.forEach(function(f){ c[entry(f.id).status]++; }); return c; }
+  function exposureList(){ return findings.filter(function(f){ return f.externalExposure===true; }); }
+
+  function renderMeta(){
+    var r = DATA.report||{}, bits=[];
+    function add(label,val){ if(val) bits.push(label+": "+maskText(String(val))); }
+    add("評価日", r.generatedAt); add("Partition", r.partition); add("Scope", r.scope);
+    add("種別", r.assessmentType); add("対象", r.target);
+    if(Array.isArray(r.regions)&&r.regions.length) add("Region", r.regions.join(", "));
+    add("Expected根拠", r.expectedStateBasis); add("制約", r.constraints); add("評価者", r.assessor);
+    var m=$("hMeta"); m.textContent="";
+    bits.forEach(function(b){ var s=ce("span"); s.textContent=b; m.appendChild(s); });
+  }
+  function renderTiles(){
+    var c=sevCounts(), sc=statusCounts(), t=$("tiles"); t.textContent="";
+    function tile(n,label,cls){ var d=ce("div","tile"+(cls?" "+cls:"")); var a=ce("div","n"); a.textContent=n; var b=ce("div","l"); b.textContent=label; d.appendChild(a); d.appendChild(b); return d; }
+    t.appendChild(tile(findings.length,"Findings 合計",""));
+    SEV.forEach(function(s){ t.appendChild(tile(c[s],s,"sev-"+s)); });
+    t.appendChild(tile(sc["未対応"]+sc["トリアージ中"]+sc["対応中"],"未完了(未対応/中)",""));
+    t.appendChild(tile(sc["対応済み"],"対応済み",""));
+  }
+  function renderProgress(){
+    var sc=statusCounts(), total=findings.length, p=$("progressPanel"); p.textContent="";
+    if(!total){ p.hidden=true; return; } p.hidden=false;
+    var closed=sc["対応済み"]+sc["リスク受容"]+sc["対象外"];
+    var lab=ce("div","progress-label");
+    lab.textContent="対応状況: 完了 "+closed+" / 全 "+total+" ("+Math.round(closed/total*100)+"%)"
+      +"  —  未対応 "+sc["未対応"]+" / トリアージ中 "+sc["トリアージ中"]+" / 対応中 "+sc["対応中"]
+      +" / リスク受容 "+sc["リスク受容"]+" / 対象外 "+sc["対象外"];
+    var bar=ce("div","progress");
+    [["未対応","seg-open"],["トリアージ中","seg-triage"],["対応中","seg-prog"],["リスク受容","seg-accept"],["対応済み","seg-done"],["対象外","seg-na"]]
+      .forEach(function(s){ var n=sc[s[0]]; if(!n) return; var sp=ce("span",s[1]); sp.style.width=(n/total*100)+"%"; sp.title=s[0]+": "+n; bar.appendChild(sp); });
+    p.appendChild(lab); p.appendChild(bar);
+  }
+  function jumpTo(fid){
+    var el=document.getElementById("f-"+fid);
+    if(!el) return;
+    if(el.scrollIntoView) el.scrollIntoView({behavior:"smooth",block:"start"});
+    var head=el.children&&el.children[0]; if(head&&head.focus) head.focus();
+  }
+  function renderExposure(){
+    var ex=exposureList(), b=$("exposureBanner"); b.textContent="";
+    if(!ex.length) return;
+    var crit=ex.filter(function(f){return f.severity==="Critical";}).length;
+    var high=ex.filter(function(f){return f.severity==="High";}).length;
+    var div=ce("div","banner");
+    var strong=ce("b"); strong.textContent="外部公開: "+ex.length+"件"; div.appendChild(strong);
+    var span=ce("span"); span.textContent=" （Critical "+crit+" / High "+high+"）— 最優先で対応してください。"; div.appendChild(span);
+    var ul=ce("ul"); ul.style.margin="8px 0 0"; ul.style.paddingLeft="20px";
+    ex.slice().sort(bySeverity).slice(0,6).forEach(function(f){
+      var li=ce("li"); li.style.cursor="pointer"; setText(li, "["+f.severity+"] "+f.id+" "+f.title);
+      li.setAttribute("title","クリックで該当findingへ移動"); li.addEventListener("click",function(){ jumpTo(f.id); });
+      ul.appendChild(li);
+    });
+    div.appendChild(ul); b.appendChild(div);
+  }
+  function renderSummary(){
+    var s=DATA.summary||{}, panel=$("summaryPanel"), body=$("summaryBody");
+    var has = s.overview || (s.topRisks&&s.topRisks.length) || (s.immediateActions&&s.immediateActions.length);
+    if(!has){ panel.hidden=true; return; } panel.hidden=false; body.textContent="";
+    if(s.overview){ var p=ce("div","kv"); var v=ce("div","v"); setText(v,s.overview); p.appendChild(v); body.appendChild(p); }
+    function list(title,arr){ if(!Array.isArray(arr)||!arr.length) return;
+      var k=ce("div","kv"); var kk=ce("div","k"); kk.textContent=title; var v=ce("div","v"); var ul=ce("ul"); ul.style.margin="4px 0"; ul.style.paddingLeft="20px";
+      arr.forEach(function(x){ var li=ce("li"); setText(li,x); ul.appendChild(li); }); v.appendChild(ul); k.appendChild(kk); k.appendChild(v); body.appendChild(k); }
+    list("最大リスク", s.topRisks); list("即時対応", s.immediateActions);
+  }
+
+  // ---- filters UI ---------------------------------------------------------
+  function buildFilters(){
+    var sc=$("sevChips");
+    SEV.forEach(function(s){
+      var c=ce("button","chip sev-"+s); c.textContent=s; c.setAttribute("aria-pressed","true");
+      c.addEventListener("click",function(){ var on=c.getAttribute("aria-pressed")==="true"; if(on){filter.sev.delete(s);c.setAttribute("aria-pressed","false");} else {filter.sev.add(s);c.setAttribute("aria-pressed","true");} renderFindings(); });
+      sc.appendChild(c);
+    });
+    var pillars=Array.from(new Set(findings.map(function(f){return f.pillar;}).filter(Boolean))).sort();
+    pillars.forEach(function(p){ var o=ce("option"); o.value=p; o.textContent=p; $("pillarSel").appendChild(o); });
+    STATUSES.forEach(function(s){ var o=ce("option"); o.value=s; o.textContent=s; $("statusSel").appendChild(o); });
+    $("pillarSel").addEventListener("change",function(){ filter.pillar=this.value; renderFindings(); });
+    $("statusSel").addEventListener("change",function(){ filter.status=this.value; renderFindings(); });
+    $("expoOnly").addEventListener("change",function(){ filter.expo=this.checked; renderFindings(); });
+    $("sortSel").addEventListener("change",function(){ filter.sort=this.value; renderFindings(); });
+    var t; $("search").addEventListener("input",function(){ var v=this.value; clearTimeout(t); t=setTimeout(function(){ filter.q=v.toLowerCase(); renderFindings(); },120); });
+    $("pillarSel").setAttribute("aria-label","Pillarで絞り込み"); $("statusSel").setAttribute("aria-label","ステータスで絞り込み");
+    $("sortSel").setAttribute("aria-label","並び替え"); $("search").setAttribute("aria-label","検索"); $("expoOnly").setAttribute("aria-label","外部公開のみ表示");
+  }
+
+  function bySeverity(a,b){ return (SEV_RANK[a.severity]-SEV_RANK[b.severity]) || String(a.id).localeCompare(String(b.id)); }
+  function byStatus(a,b){ return (STATUS_RANK[entry(a.id).status]-STATUS_RANK[entry(b.id).status]) || bySeverity(a,b); }
+  function byId(a,b){ return String(a.id).localeCompare(String(b.id)); }
+
+  function matches(f){
+    if(!filter.sev.has(f.severity)) return false;
+    if(filter.pillar && f.pillar!==filter.pillar) return false;
+    if(filter.status && entry(f.id).status!==filter.status) return false;
+    if(filter.expo && f.externalExposure!==true) return false;
+    if(filter.q){
+      var e=entry(f.id);
+      var hay=[f.id,f.title,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
+        f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),e.comment,e.reviewOwner]
+        .filter(Boolean).join(" ").toLowerCase();
+      if(hay.indexOf(filter.q)<0) return false;
+    }
+    return true;
+  }
+
+  // ---- finding card -------------------------------------------------------
+  var FIELDS = [["scope","Scope"],["evidence","Evidence"],["current","Current"],["expected","Expected"],
+    ["gap","Gap"],["risk","Risk"],["remediation","Remediation"],["validation","Validation"],
+    ["owner","Owner"],["confidence","Confidence"],["estimatedSavings","削減見込み"],["source","Source"]];
+
+  function card(f){
+    var e=entry(f.id);
+    var root=ce("div","finding sev-"+f.severity); root.id="f-"+f.id;
+    if(e.status==="対応済み"||e.status==="対象外") root.classList.add("is-resolved");
+
+    var head=ce("div","fhead");
+    var badge=ce("span","badge sev-"+f.severity); badge.textContent=f.severity; head.appendChild(badge);
+    var mid=ce("div"); mid.style.flex="1";
+    var tline=ce("div"); var ti=ce("span","ftitle"); setText(ti,f.title); var fid=ce("span","fid"); fid.textContent=" "+f.id;
+    tline.appendChild(ti); tline.appendChild(fid); mid.appendChild(tline);
+    var tags=ce("div","tags");
+    if(f.externalExposure===true){ var x=ce("span","tag exposure"); x.textContent="外部公開"; tags.appendChild(x); }
+    [f.pillar,f.domain].filter(Boolean).forEach(function(v){ var s=ce("span","tag"); s.textContent=v; tags.appendChild(s); });
+    (Array.isArray(f.tags)?f.tags:[]).forEach(function(v){ var s=ce("span","tag"); setText(s,v); tags.appendChild(s); });
+    var stb=ce("span","st "+(STATUS_CLASS[e.status]||"st-open")); stb.textContent=e.status; stb.id="stb-"+f.id; tags.appendChild(stb);
+    mid.appendChild(tags); head.appendChild(mid); root.appendChild(head);
+
+    var body=ce("div","fbody"); var grid=ce("div","grid");
+    FIELDS.forEach(function(p){ var val=f[p[0]]; if(val==null||val==="") return;
+      var kv=ce("div","kv"); var k=ce("div","k"); k.textContent=p[1]; var v=ce("div","v"); setText(v,val);
+      kv.appendChild(k); kv.appendChild(v); grid.appendChild(kv); });
+    body.appendChild(grid);
+    if(Array.isArray(f.references)&&f.references.length){
+      var rk=ce("div","kv"); var rkk=ce("div","k"); rkk.textContent="References"; var rv=ce("div","v"); rk.appendChild(rkk);
+      f.references.forEach(function(ref){ if(!ref||!ref.url) return; var u=String(ref.url); var lbl=String(ref.label||u);
+        if(/^https?:\/\//i.test(u)){ var a=ce("a"); a.href=u; a.target="_blank"; a.rel="noopener noreferrer"; setText(a,lbl); rv.appendChild(a); }
+        else { var sp=ce("span"); setText(sp,lbl+" ("+u+")"); rv.appendChild(sp); }
+        rv.appendChild(document.createTextNode("  ")); });
+      rk.appendChild(rv); body.appendChild(rk);
+    }
+    if(collapsed) body.hidden=true;
+    head.style.cursor="pointer"; head.setAttribute("role","button"); head.setAttribute("tabindex","0");
+    head.setAttribute("aria-expanded", collapsed?"false":"true");
+    function toggle(){ body.hidden=!body.hidden; review.hidden=body.hidden; head.setAttribute("aria-expanded", body.hidden?"false":"true"); }
+    head.addEventListener("click",function(ev){ if(ev.target.tagName==="A") return; toggle(); });
+    head.addEventListener("keydown",function(ev){ if(ev.key==="Enter"||ev.key===" "){ if(ev.preventDefault) ev.preventDefault(); toggle(); } });
+    root.appendChild(body);
+
+    var review=ce("div","review");
+    var left=ce("div");
+    var sl=ce("label"); sl.textContent="ステータス"; sl.htmlFor="sel-"+f.id; left.appendChild(sl);
+    var sel=ce("select"); sel.id="sel-"+f.id;
+    STATUSES.forEach(function(s){ var o=ce("option"); o.value=s; o.textContent=s; if(s===e.status)o.selected=true; sel.appendChild(o); });
+    sel.addEventListener("change",function(){ e.status=this.value; saveState();
+      stb.className="st "+(STATUS_CLASS[e.status]||"st-open"); stb.textContent=e.status;
+      root.classList.toggle("is-resolved", e.status==="対応済み"||e.status==="対象外");
+      renderTiles(); renderProgress(); if(filter.status) renderFindings(); });
+    left.appendChild(sel);
+    var ol=ce("label"); ol.textContent="Owner(上書き)"; ol.htmlFor="own-"+f.id; ol.style.marginTop="8px"; left.appendChild(ol);
+    var own=ce("input"); own.type="text"; own.id="own-"+f.id; own.value=e.reviewOwner||""; own.placeholder=f.owner||"";
+    own.addEventListener("input",function(){ e.reviewOwner=this.value; saveState(); });
+    left.appendChild(own);
+    var right=ce("div");
+    var cl=ce("label"); cl.textContent="コメント / 対応メモ"; cl.htmlFor="cmt-"+f.id; right.appendChild(cl);
+    var ta=ce("textarea"); ta.id="cmt-"+f.id; ta.value=e.comment||"";
+    var dt2; ta.addEventListener("input",function(){ e.comment=this.value; clearTimeout(dt2); dt2=setTimeout(saveState,200); });
+    right.appendChild(ta);
+    review.appendChild(left); review.appendChild(right);
+    if(collapsed) review.hidden=true;
+    root.appendChild(review);
+    return root;
+  }
+
+  function renderFindings(){
+    var host=$("findings"); host.textContent="";
+    var vis=findings.filter(matches);
+    var cmp = filter.sort==="status"?byStatus : filter.sort==="id"?byId : bySeverity;
+    vis.sort(cmp);
+    $("count").textContent = vis.length+" / "+findings.length+" 件";
+    if(!vis.length){ var d=ce("div","empty"); d.textContent="該当する finding はありません。"; host.appendChild(d); return; }
+    var frag=document.createDocumentFragment();
+    vis.forEach(function(f){ frag.appendChild(card(f)); });
+    host.appendChild(frag);
+  }
+
+  // ---- toolbar actions ----------------------------------------------------
+  function toast(msg){ var t=$("toast"); t.textContent=msg; t.classList.add("show"); setTimeout(function(){ t.classList.remove("show"); },1600); }
+  function fname(ext){ var r=DATA.report||{}; var base=(r.title||"alibaba-cloud-assessment").replace(/[^\w.-]+/g,"_"); return base+"_"+(r.generatedAt||"")+"."+ext; }
+  function download(text,mime,name){ var blob=new Blob([text],{type:mime}); var url=URL.createObjectURL(blob);
+    var a=ce("a"); a.href=url; a.download=name; document.body.appendChild(a); a.click();
+    setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); },0); }
+
+  $("maskBtn").addEventListener("click",function(){ masking=!masking; this.textContent="公開用マスク: "+(masking?"ON":"OFF");
+    document.body.classList.toggle("maskon",masking); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
+  $("expandBtn").addEventListener("click",function(){ collapsed=!collapsed; renderFindings(); });
+  $("printBtn").addEventListener("click",function(){ window.print(); });
+  $("exportJson").addEventListener("click",function(){
+    download(JSON.stringify({reportId:REPORT_ID,savedAt:new Date().toISOString(),state:state},null,2),
+      "application/json", fname("review.json")); toast("レビュー状態を書き出しました"); });
+  $("importBtn").addEventListener("click",function(){ $("importFile").click(); });
+  $("importFile").addEventListener("change",function(){ var f=this.files&&this.files[0]; if(!f) return;
+    var rd=new FileReader(); rd.onload=function(){ try{ var obj=JSON.parse(rd.result); var inc=(obj&&obj.state)?obj.state:obj;
+      if(!inc||typeof inc!=="object") throw new Error("形式が不正です");
+      Object.keys(inc).forEach(function(k){ state[k]=Object.assign(entry(k),inc[k]||{}); });
+      saveState(); renderTiles(); renderProgress(); renderFindings(); toast("レビュー状態を読み込みました"); }
+      catch(e){ alert("読み込み失敗: "+e); } }; rd.readAsText(f); this.value=""; });
+  $("exportHtml").addEventListener("click",function(){
+    if(masking && !confirm("「公開用マスク」は表示上のみです。元データを含むHTMLを書き出します。続行しますか？（真に秘匿するには render_report.py --mask で生成してください）")) return;
+    var safe=JSON.stringify(state).replace(/&/g,"\\u0026").replace(/</g,"\\u003c").replace(/>/g,"\\u003e");
+    var el=document.getElementById("initial-review-state");
+    if(!el){ el=document.createElement("script"); el.type="application/json"; el.id="initial-review-state"; document.body.appendChild(el); }
+    el.textContent=safe;
+    download("<!DOCTYPE html>\n"+document.documentElement.outerHTML,"text/html;charset=utf-8",fname("annotated.html"));
+    toast("注釈付きHTMLを書き出しました"); });
+
+  // ---- init ---------------------------------------------------------------
+  if(masking) document.body.classList.add("maskon");
+  $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
+  renderMeta(); renderTiles(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    sys.exit(main())

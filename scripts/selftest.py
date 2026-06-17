@@ -346,9 +346,59 @@ def test_pagination() -> None:
           any(g.get("reason") == "page-limit" for g in col4.coverage_gaps))
 
 
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def test_validation() -> None:
+    def warns(doc):
+        _, w = rr.normalize(doc)
+        return w
+
+    base = {"id": "X", "severity": "High", "title": "t"}
+    check("validate: unknown pillar warns", any("pillar" in x for x in warns({"findings": [{**base, "pillar": "weird"}]})))
+    check("validate: unknown confidence warns",
+          any("confidence" in x for x in warns({"findings": [{**base, "confidence": "maybe"}]})))
+    check("validate: non-bool externalExposure warns",
+          any("externalExposure" in x for x in warns({"findings": [{**base, "externalExposure": "yes"}]})))
+    check("validate: references without url warns",
+          any("references" in x for x in warns({"findings": [{**base, "references": [{"label": "x"}]}]})))
+    check("validate: relatedTo wrong type warns",
+          any("relatedTo" in x for x in warns({"findings": [{**base, "relatedTo": [1, 2]}]})))
+    check("validate: dangling relatedTo warns",
+          any("リンク切れ" in x for x in warns({"findings": [{**base, "relatedTo": ["NOPE"]}]})))
+    check("validate: unsafe id warns", any("アンカー" in x for x in warns({"findings": [{**base, "id": "bad id!"}]})))
+    out, _ = rr.normalize({"findings": [{**base, "confidence": "high"}]})
+    check("validate: confidence normalized to canonical", out["findings"][0]["confidence"] == "High")
+
+    # --strict must refuse to write output and exit non-zero on any warning.
+    bad = pathlib.Path(tempfile.mkdtemp()) / "f.json"
+    bad.write_text(json.dumps({"findings": [{**base, "relatedTo": ["MISSING"]}]}), encoding="utf-8")
+    out_html = str(bad) + ".html"
+    check_raises("strict: warnings cause non-zero exit", SystemExit,
+                 lambda: rr.main([str(bad), "-o", out_html, "--strict"]))
+    check("strict: no output written when aborting", not pathlib.Path(out_html).exists())
+
+    # Bundled example must be schema-clean (zero warnings).
+    example = json.loads((ROOT / "examples" / "findings.example.json").read_text(encoding="utf-8"))
+    check("validate: bundled example has no warnings", warns(example) == [])
+
+
+def test_schema_sync() -> None:
+    schema = json.loads((ROOT / "references" / "findings.schema.json").read_text(encoding="utf-8"))
+    check("schema: valid JSON + draft-07", schema.get("$schema", "").endswith("draft-07/schema#"))
+    props = schema["properties"]["findings"]["items"]["properties"]
+    check("schema: severity enum == code", set(props["severity"]["enum"]) == set(rr.SEVERITIES))
+    check("schema: pillar enum == code", set(props["pillar"]["enum"]) == rr.PILLARS)
+    check("schema: confidence enum == code", set(props["confidence"]["enum"]) == set(rr.CONFIDENCES))
+    check("schema: findings required", schema["properties"]["findings"]["items"]["required"] == ["id", "severity", "title"])
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
+    print("== validation / schema ==")
+    test_validation()
+    test_schema_sync()
     print("== mask parity (python ⇆ in-browser) ==")
     test_mask_parity()
     print("== pagination ==")

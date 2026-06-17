@@ -84,12 +84,19 @@ HTMLレポート上で各findingに付く、レビュアー編集用フィール
 - `comment`: 自由記入
 - `reviewOwner`: レビュー時のowner上書き(任意)
 
-## 検証ルール（render_report.py が行う最低限のチェック）
+## 検証ルール（render_report.py が行うチェック）
 
 - トップレベルに `findings`(配列)が必須。`report` は無ければ既定で補完。
 - 各findingに `id`・`severity`・`title` が必須。`severity` は5種のいずれか(未知値は `Info` 扱い+警告)。
-- `id` は重複不可(重複時は警告し、後勝ちにせず両方残すが状態保存キーが衝突しうるため修正を促す)。
+- `id` は重複不可、かつ `[A-Za-z0-9._:-]` 推奨(DOM id・`#f-<id>` ディープリンク・localStorageキーに使うため)。
+- `pillar`(security|cost|best-practice)・`confidence`(High|Medium|Low)は enum 検証(未知値は警告、confidenceは大文字小文字を正規化)。
+- `externalExposure` は真偽値、`references` は各要素に `url` 必須、`relatedTo`/`tags` は文字列配列。`relatedTo` の参照先が存在しなければ「リンク切れ」警告。
 - 文字列はすべてプレーンテキストとして扱い、HTMLとして解釈しない(XSS対策)。
+
+### 機械可読スキーマと厳格モード
+
+- 形式定義: [`findings.schema.json`](findings.schema.json)(JSON Schema draft-07)。外部の検証ツール(`ajv` 等)でも使える。enumはselftestで `render_report.py` と同期検証している。
+- `python3 scripts/render_report.py findings.json --strict -o out.html` は、上記の警告が1件でもあれば**出力せず非ゼロ終了**する。CIや確定レポート生成前の品質ゲートに使う。
 
 ## 最小例
 

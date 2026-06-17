@@ -37,6 +37,12 @@ __version__ = "1.1.0"
 SCHEMA_VERSION = "1.0"
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
 _SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}
+PILLARS = {"security", "cost", "best-practice"}
+CONFIDENCES = ["High", "Medium", "Low"]
+_CONF_LOOKUP = {c.lower(): c for c in CONFIDENCES}
+# id is interpolated into a DOM id, a URL hash (#f-<id>) and a localStorage key,
+# so restrict it to characters that are safe in all three.
+_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 # Redaction targets (see README "機微情報の扱い"). We redact values that are
 # externally attributable to the assessed account:
@@ -186,6 +192,9 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         seen_ids.add(fid)
         finding["id"] = fid
 
+        if not _ID_RE.match(fid):
+            warnings.append(f"{fid}: id に推奨外の文字。アンカー/ディープリンクが壊れる可能性（[A-Za-z0-9._:-] を推奨）。")
+
         sev_raw = str(finding.get("severity") or "Info")
         sev = _SEV_LOOKUP.get(sev_raw.lower())
         if sev is None:
@@ -194,9 +203,51 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         finding["severity"] = sev
 
         finding["title"] = str(finding.get("title") or "(untitled)")
-        if isinstance(finding.get("pillar"), str):
-            finding["pillar"] = finding["pillar"].strip().lower()
+
+        pillar = finding.get("pillar")
+        if isinstance(pillar, str):
+            finding["pillar"] = pillar.strip().lower()
+            if finding["pillar"] not in PILLARS:
+                warnings.append(f"{fid}: 未知の pillar '{finding['pillar']}'（security|cost|best-practice を推奨）。")
+        elif pillar is not None:
+            warnings.append(f"{fid}: pillar は文字列で指定してください。")
+
+        conf = finding.get("confidence")
+        if isinstance(conf, str):
+            canon = _CONF_LOOKUP.get(conf.strip().lower())
+            if canon:
+                finding["confidence"] = canon
+            else:
+                warnings.append(f"{fid}: 未知の confidence '{conf}'（High|Medium|Low）。")
+        elif conf is not None:
+            warnings.append(f"{fid}: confidence は文字列で指定してください。")
+
+        if "externalExposure" in finding and not isinstance(finding["externalExposure"], bool):
+            warnings.append(f"{fid}: externalExposure は true/false で指定してください。")
+
+        refs = finding.get("references")
+        if refs is not None and (not isinstance(refs, list)
+                                 or any(not isinstance(r, dict) or not isinstance(r.get("url"), str)
+                                        or not r.get("url") for r in refs)):
+            warnings.append(f"{fid}: references は [{{url, label?}}] の配列で、各要素に url(文字列) が必要です。")
+
+        rel = finding.get("relatedTo")
+        if rel is not None and (not isinstance(rel, list) or any(not isinstance(x, str) for x in rel)):
+            warnings.append(f"{fid}: relatedTo は文字列IDの配列で指定してください。")
+
+        tags = finding.get("tags")
+        if tags is not None and (not isinstance(tags, list) or any(not isinstance(x, str) for x in tags)):
+            warnings.append(f"{fid}: tags は文字列配列で指定してください。")
+
         norm_findings.append(finding)
+
+    # Dangling relatedTo (a cross-link to a finding that does not exist).
+    for finding in norm_findings:
+        rel = finding.get("relatedTo")
+        if isinstance(rel, list):
+            for rid in rel:
+                if isinstance(rid, str) and rid not in seen_ids:
+                    warnings.append(f"{finding['id']}: relatedTo の '{rid}' に対応する finding がありません（リンク切れ）。")
 
     out = {
         "schemaVersion": data.get("schemaVersion", SCHEMA_VERSION),
@@ -237,6 +288,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mask", action="store_true",
                    help="Redact sensitive values (UID/AccessKey/IP/email) before embedding.")
     p.add_argument("--title", help="Override the report title.")
+    p.add_argument("--strict", action="store_true",
+                   help="Treat schema warnings as errors: do not write output, exit non-zero.")
     return p.parse_args(argv)
 
 
@@ -251,6 +304,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"JSON解析に失敗しました: {exc}")
 
     data, warnings = normalize(raw)
+    if args.strict and warnings:
+        for w in warnings:
+            print(f"[error] {w}", file=sys.stderr)
+        raise SystemExit(f"--strict: {len(warnings)} 件の検証警告のため中止しました（出力なし）。")
     if args.title:
         data["report"]["title"] = args.title
     if args.mask:

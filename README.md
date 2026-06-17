@@ -225,4 +225,4 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 - **ライセンス**: MIT([`LICENSE`](LICENSE))。
 - **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
 - **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。
-- **品質ゲート**: `python3 scripts/selftest.py`(140チェック)、`render_report.py --strict`。
+- **品質ゲート**: `python3 scripts/selftest.py`(オフライン回帰テスト一式)、`render_report.py --strict`、CI(ruff/bandit/py3.9–3.12/node)。

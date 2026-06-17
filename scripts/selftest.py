@@ -212,6 +212,24 @@ def test_mask_parity() -> None:
         os.unlink(js_path)
     check("report JS: valid syntax (node --check)", rc.returncode == 0)
 
+    # Functionally execute csvCell against hostile inputs (formula injection).
+    def _slice(a, b):
+        return src[src.index(a):src.index(b)]
+
+    harness2 = ("var masking=false;\n" + _slice("function ipv4IsGlobal", "function setText(el,t)")
+                + "\n" + _slice("function csvCell", "function exportCsv")
+                + '\nconsole.log(JSON.stringify(["=SUM(A1)","@x","-2","a\\"b","ok"].map(csvCell)));\n')
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+        fh.write(harness2)
+        h2 = fh.name
+    try:
+        cells = json.loads(subprocess.check_output([node, h2], text=True, timeout=30))
+    finally:
+        os.unlink(h2)
+    check("csv: formula-prefix neutralized", cells[0] == "\"'=SUM(A1)\"" and cells[1] == "\"'@x\"" and cells[2] == "\"'-2\"")
+    check("csv: internal quotes doubled", cells[3] == '"a""b"')
+    check("csv: benign cell only quoted", cells[4] == '"ok"')
+
 
 # ---------------------------------------------------------------------------
 # collect_evidence

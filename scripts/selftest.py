@@ -141,6 +141,25 @@ def test_render() -> None:
     for pat in [r'<script[^>]+src\s*=', r'<link\b', r'@import', r'\bfetch\s*\(', r'XMLHttpRequest']:
         check("ux: still no external loader " + pat, re.search(pat, html3, re.I) is None)
 
+    # Round 5 robustness: stable report id, hardened import, large reports.
+    a1, _ = rr.normalize({"report": {"title": "T", "generatedAt": "2026-01-01", "target": "acct X"},
+                          "findings": [{"id": "1", "title": "a", "severity": "Low"}]})
+    a2, _ = rr.normalize({"report": {"title": "T", "generatedAt": "2026-01-01", "target": "acct X"},
+                          "findings": [{"id": "1", "title": "a", "severity": "Low"},
+                                       {"id": "2", "title": "b", "severity": "Low"}]})
+    check("robust: report id stable across finding count", rr.compute_report_id(a1) == rr.compute_report_id(a2))
+    c1, _ = rr.normalize({"report": {"title": "T", "reportId": "my id/123"}, "findings": []})
+    check("robust: explicit reportId honored + sanitized", rr.compute_report_id(c1) == "my_id_123")
+    check("robust: sanitizeEntry + STATUS_SET present", "function sanitizeEntry" in tmpl and "STATUS_SET" in tmpl)
+    check("robust: import uses sanitizeEntry", "state[k]=sanitizeEntry(inc[k])" in tmpl)
+    check("robust: print hides per-finding actions", ".factions{display:none" in tmpl)
+    big, _ = rr.normalize({"report": {"title": "big"},
+                           "findings": [{"id": f"F{i}", "severity": "Low", "title": f"t{i}", "pillar": "security"}
+                                        for i in range(800)]})
+    big_html = rr.build_html(big, mask_default=False)
+    check("robust: 800-finding report renders one offline file",
+          "F799" in big_html and re.search(r'<script[^>]+src=', big_html, re.I) is None)
+
 
 # ---------------------------------------------------------------------------
 # mask parity: the in-browser maskText() must match Python mask_value() so the

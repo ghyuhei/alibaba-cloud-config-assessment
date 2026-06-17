@@ -208,8 +208,13 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
 
 
 def compute_report_id(data: dict[str, Any]) -> str:
+    """Stable id keyed to the *assessment*, not its finding count, so review
+    annotations in localStorage survive re-rendering after findings are added or
+    removed. An explicit report.reportId pins it across title/date changes."""
     report = data["report"]
-    seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target','')}|{len(data['findings'])}"
+    if report.get("reportId"):
+        return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(report["reportId"]))[:64]
+    seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target', '')}"
     return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
 
 
@@ -368,7 +373,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .maskon header,.maskon .finding{outline:0}
   .maskon #maskBtn{background:var(--exposure);color:#fff;border-color:var(--exposure)}
   @media print{
-    header{position:static} .toolbar,.filters,#filterPanel,.review select,.review input,#maskBtn{display:none!important}
+    header{position:static} .toolbar,.filters,#filterPanel,.review select,.review input,#maskBtn,.factions{display:none!important}
     .fbody,.review{display:block!important}
     .finding{break-inside:avoid;border-color:#bbb} body{background:#fff}
     .review textarea{border:none;min-height:0}
@@ -440,6 +445,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   var SEV = ["Critical","High","Medium","Low","Info"];
   var SEV_RANK = {Critical:0,High:1,Medium:2,Low:3,Info:4};
   var STATUSES = ["未対応","トリアージ中","対応中","リスク受容","対応済み","対象外"];
+  var STATUS_SET = {"未対応":1,"トリアージ中":1,"対応中":1,"リスク受容":1,"対応済み":1,"対象外":1};
   var STATUS_CLASS = {"未対応":"st-open","トリアージ中":"st-triage","対応中":"st-prog","リスク受容":"st-accept","対応済み":"st-done","対象外":"st-na"};
   var STATUS_RANK = {"未対応":0,"トリアージ中":1,"対応中":2,"リスク受容":3,"対象外":4,"対応済み":5};
   var findings = Array.isArray(DATA.findings) ? DATA.findings : [];
@@ -495,9 +501,19 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(initEl){ try{ Object.assign(state, JSON.parse(initEl.textContent)||{}); }catch(e){} }
     try{ var ls=localStorage.getItem(STORAGE_KEY); if(ls) Object.assign(state, JSON.parse(ls)||{}); }catch(e){}
   })();
+  // Coerce any stored entry to a known-good shape: an unknown status (corrupt
+  // localStorage or a hand-edited import) must never break counts/sorting.
+  function sanitizeEntry(o){
+    o = (o && typeof o==="object") ? o : {};
+    return { status: STATUS_SET[o.status] ? o.status : "未対応",
+             comment: typeof o.comment==="string" ? o.comment.slice(0,50000) : "",
+             reviewOwner: typeof o.reviewOwner==="string" ? o.reviewOwner.slice(0,2000) : "" };
+  }
   function entry(id){
-    if(!state[id]) state[id] = {status:"未対応",comment:"",reviewOwner:""};
-    if(state[id].status==null) state[id].status="未対応";
+    if(!state[id] || !STATUS_SET[state[id].status]
+       || typeof state[id].comment!=="string" || typeof state[id].reviewOwner!=="string"){
+      state[id] = sanitizeEntry(state[id]);
+    }
     return state[id];
   }
   var storageWarned=false;
@@ -774,9 +790,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
   $("importBtn").addEventListener("click",function(){ $("importFile").click(); });
   $("importFile").addEventListener("change",function(){ var f=this.files&&this.files[0]; if(!f) return;
     var rd=new FileReader(); rd.onload=function(){ try{ var obj=JSON.parse(rd.result); var inc=(obj&&obj.state)?obj.state:obj;
-      if(!inc||typeof inc!=="object") throw new Error("形式が不正です");
-      Object.keys(inc).forEach(function(k){ state[k]=Object.assign(entry(k),inc[k]||{}); });
-      saveState(); renderTiles(); renderProgress(); renderFindings(); toast("レビュー状態を読み込みました"); }
+      if(!inc||typeof inc!=="object"||Array.isArray(inc)) throw new Error("形式が不正です");
+      var n=0; Object.keys(inc).forEach(function(k){ state[k]=sanitizeEntry(inc[k]); n++; });
+      saveState(); renderTiles(); renderProgress(); renderFindings(); toast("レビュー状態を読み込みました ("+n+"件)"); }
       catch(e){ alert("読み込み失敗: "+e); } }; rd.readAsText(f); this.value=""; });
   $("exportHtml").addEventListener("click",function(){
     if(masking && !confirm("「公開用マスク」は表示上のみです。元データを含むHTMLを書き出します。続行しますか？（真に秘匿するには render_report.py --mask で生成してください）")) return;

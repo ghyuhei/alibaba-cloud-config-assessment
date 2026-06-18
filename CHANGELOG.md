@@ -23,9 +23,11 @@ Resource Directory（マルチアカウント）を一級市民に。`schemaVers
 - **カバレッジバナー**: `findings.json` の `coverage`(評価済み/全アカウント・未評価一覧)をレポート先頭に警告表示。**部分スキャンを完全と誤認させない**。
 - **`deploy/`**: クロスアカウント読み取りロールの Terraform(alicloud)+ 信頼ポリシーJSON + 展開手順。`--rd-assess-members` の前提ロールをワンステップで用意(最小権限の読み取り専用、AdministratorAccess不要)。
 - **`accounts-index.json`**: コレクタ→レポートの橋渡し。各メンバーの結果・raw配置・`coverage` への転記ヒントを出力。各 finding を `account` でタグ付けする運用を SKILL に明記。
+- **権限不足=カバレッジgap(正直さ修正)**: `Forbidden`/`NoPermission` の読み取りを scope ごとに `coverageGaps`(`permission-denied`)として記録し `coverageComplete` を false に。`EntityNotExist`(サービス未有効)とは区別。権限で塞がれた範囲を「完全」と言わない。
+- **横断サマリ(影響アカウント数)**: `findingType` で同一設定不備を複数アカウント集約し「Nアカウントに影響」を表示・クリック絞り込み(広く効く是正を優先)。
 
 ### Tooling
-- 自己テスト 143 → 182(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch/per-member-error隔離)、secret scrub、Control Policy attachment、account次元、coverage、deployテンプレート、accounts-index)。CIの dry-run ゲートを `--rd-assess-members` に拡張。スクリプト `__version__` 1.2.0。
+- 自己テスト 143 → 193(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch/per-member-error隔離)、secret scrub、Control Policy attachment、account次元、coverage、deployテンプレート、accounts-index)。CIの dry-run ゲートを `--rd-assess-members` に拡張。スクリプト `__version__` 1.2.0。
 
 ## [1.1.0] - 2026-06-18
 

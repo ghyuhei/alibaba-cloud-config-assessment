@@ -242,7 +242,7 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 
 ## プロジェクト情報
 
-- **バージョン**: 1.1.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **バージョン**: 1.2.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
 - **ライセンス**: MIT([`LICENSE`](LICENSE))。
 - **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
 - **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。

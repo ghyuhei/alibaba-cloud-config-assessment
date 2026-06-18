@@ -507,6 +507,11 @@ class Collector:
                 self.accounts.append({"accountId": uid, "result": "assessed",
                                       "displayName": acct.get("DisplayName")})
                 assessed += 1
+            except Exception as exc:  # noqa: BLE001 - one member must never abort the whole RD scan
+                self.accounts.append({"accountId": uid, "result": "error", "error": str(exc)[:200]})
+                self.coverage_gaps.append({"label": f"accounts/{uid}", "reason": "collect-error",
+                                           "detail": f"unexpected error collecting member: {str(exc)[:200]}"})
+                failed += 1
             finally:
                 self._scope = ""
                 self._cred_env = None

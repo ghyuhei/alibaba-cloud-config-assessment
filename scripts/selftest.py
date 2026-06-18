@@ -456,6 +456,7 @@ def test_multi_account() -> None:
         {"AccountId": "2001", "Status": "CreateSuccess", "DisplayName": "ok"},
         {"AccountId": "2002", "Status": "CreateSuccess"},   # assume fails
         {"AccountId": "2003", "Status": "CreateSuccess"},   # identity mismatch
+        {"AccountId": "2004", "Status": "CreateSuccess"},   # raises mid-collection
     ]}}})
     col2._assume_role = lambda uid, role: (None if uid == "2002"
                                            else {"ALIBABA_CLOUD_ACCESS_KEY_ID": "k",
@@ -469,6 +470,8 @@ def test_multi_account() -> None:
         if action == "GetCallerIdentity":
             uid = col2._scope.split("/")[-1] if col2._scope else "1000"
             return {"AccountId": "9999" if uid == "2003" else uid}  # 2003 -> mismatch
+        if col2._scope == "accounts/2004":
+            raise RuntimeError("boom")  # unexpected error must NOT abort the whole scan
         return {}
 
     col2.run_aliyun = fake_run_aliyun  # type: ignore[method-assign]
@@ -478,9 +481,10 @@ def test_multi_account() -> None:
     check("members: healthy member assessed", results.get("2001") == "assessed")
     check("members: assume failure -> not assessed", results.get("2002") == "assume-failed")
     check("members: identity mismatch caught", results.get("2003") == "identity-mismatch")
+    check("members: per-member error isolated (scan continues)", results.get("2004") == "error")
     reasons = {g.get("reason") for g in col2.coverage_gaps}
     check("members: failures recorded as coverage gaps",
-          "assume-failed" in reasons and "identity-mismatch" in reasons)
+          {"assume-failed", "identity-mismatch", "collect-error"} <= reasons)
     # 2001 collected under its own scope; 2002 (assume-failed) never entered a scope;
     # the scope is always reset to "" afterward (no cred/scope leakage between members).
     check("members: healthy member collected under accounts/2001 scope", "accounts/2001" in scopes_seen)

@@ -52,16 +52,19 @@ jobs:
       - name: Report loads zero external resources
         run: |
           ! grep -Eiq '<script[^>]+src=|<link |@import|XMLHttpRequest|fetch\(' /tmp/report.html
-      - name: Collector dry-run plan is read-only
+      - name: Collector dry-run plan is read-only (incl. multi-account)
         run: |
           python3 scripts/collect_evidence.py --dry-run --regions cn-hangzhou,ap-southeast-1 \
-            --include-rd-members --include-oss --out /tmp/ev
+            --rd-assess-members --include-oss --out /tmp/ev
           python3 - <<'PY'
           import json
           m = json.load(open('/tmp/ev/manifest.json'))
+          # AssumeRole is the only allowed non-Describe action (authentication, not mutation).
           bad = [c['cmd'] for c in m['commands']
                  if c.get('cmd') and len(c['cmd']) >= 3
-                 and not c['cmd'][2].startswith(('Describe', 'List', 'Get', 'Query', 'Head'))]
+                 and not c['cmd'][2].startswith(('Describe', 'List', 'Get', 'Query', 'Head'))
+                 and c['cmd'][2] != 'AssumeRole']
           assert not bad, f"non-read-only planned: {bad}"
-          print(f"dry-run read-only OK: {m['commandCount']} commands")
+          assert m['multiAccount'] is True
+          print(f"dry-run read-only OK: {m['commandCount']} commands; multiAccount={m['multiAccount']}")
           PY

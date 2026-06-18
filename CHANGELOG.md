@@ -19,7 +19,7 @@ Resource Directory（マルチアカウント）を一級市民に。`schemaVers
 - `references/attack-paths.md` に **AP-8(管理/委任アカウント侵害 → RD全体掌握)** を追加。
 
 ### Tooling
-- 自己テスト 143 → 163(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch)、Control Policy attachment、account次元)。スクリプト `__version__` 1.2.0。
+- 自己テスト 143 → 164(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch/per-member-error隔離)、Control Policy attachment、account次元)。CIの dry-run ゲートを `--rd-assess-members` に拡張。スクリプト `__version__` 1.2.0。
 
 ## [1.1.0] - 2026-06-18
 

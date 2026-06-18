@@ -657,6 +657,39 @@ def test_deploy_templates() -> None:
     check("deploy: role name is configurable (matches --assume-role-name)", "role_name" in tf)
 
 
+def test_robustness() -> None:
+    check("_as_list: dict -> [dict]", ce._as_list({"a": 1}) == [{"a": 1}])
+    check("_as_list: list passthrough", ce._as_list([1, 2]) == [1, 2])
+    check("_as_list: scalar/None -> []",
+          ce._as_list(None) == [] and ce._as_list("x") == [] and ce._as_list(5) == [])
+
+    # A single item returned as a BARE OBJECT must be wrapped, not dropped/crashed.
+    colF, _ = _fake_collector(tempfile.mkdtemp(prefix="ali-fuzz-"), [{"Users": {"User": {"UserName": "solo"}}}])
+    merged = colF._collect_list("ram/users", "ram", "ListUsers", None, ("Users", "User"))
+    check("paginate: single-item-as-dict wrapped (not missed)", merged == [{"UserName": "solo"}])
+
+    # Weird pagination field types must degrade to "no more pages", not crash.
+    check("next: junk TotalCount/PageSize/PageNumber -> None",
+          ce._next_page_params({"TotalCount": "NaN", "PageSize": [], "PageNumber": None}, {}) is None)
+
+    # Regression: _expand_ram_users on a single-user-as-dict used to crash on
+    # `users[:max]` (slicing a dict). It must now process the user.
+    tmp = tempfile.mkdtemp(prefix="ali-fuzz2-")
+    colU = ce.Collector(ce.parse_args(["--out", tmp, "--include-ram-user-detail"]))
+    colU.save("raw/ram/users.json", {"data": {"Users": {"User": {"UserName": "solo"}}}})
+    seen: list = []
+    colU.run_aliyun = lambda label, *a, **k: (seen.append(label), {})[1]  # type: ignore[method-assign]
+    colU._expand_ram_users()  # must not raise
+    check("expand_ram_users: single-user-as-dict handled (no crash)", any("solo" in s for s in seen))
+
+    # Regression: folder recursion on a single-folder-as-dict must not crash.
+    colD = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-fuzz3-"), "--include-rd-members"]))
+    colD.save("raw/resourcedirectory/get.json", {"data": {"RootFolderId": "r-1"}})
+    colD.run_aliyun = lambda *a, **k: {"Folders": {"Folder": {"FolderId": "fd-9"}}}  # type: ignore[method-assign]
+    colD._expand_resource_directory()  # must not raise (iterating a dict-as-list)
+    check("expand_resource_directory: single-folder-as-dict handled", "fd-9" in colD._cp_targets or "r-1" in colD._cp_targets)
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
@@ -672,6 +705,8 @@ def main() -> int:
     test_report_dom()
     print("== pagination ==")
     test_pagination()
+    print("== robustness (malformed responses) ==")
+    test_robustness()
     print("== collect_evidence ==")
     test_collector()
     print()

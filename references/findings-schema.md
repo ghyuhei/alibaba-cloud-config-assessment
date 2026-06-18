@@ -54,6 +54,7 @@
   "severity": "Critical",          // 必須。"Critical"|"High"|"Medium"|"Low"|"Info"
   "pillar": "security",            // 必須。"security"|"cost"|"best-practice"
   "domain": "external-exposure",   // 任意。finding-taxonomy.md の domain
+  "account": "1234567890123456",   // 任意。マルチアカウント(Resource Directory)時の対象アカウントUID/表示名。HTMLで絞り込み可
   "title": "OSSバケットが匿名書き込み可能", // 必須
   "scope": "acct 1234****:oss/<bucket>",   // 任意
   "evidence": "ossutil stat → ACL=public-read-write", // 任意

@@ -161,6 +161,17 @@ def test_render() -> None:
     check("robust: 800-finding report renders one offline file",
           "F799" in big_html and re.search(r'<script[^>]+src=', big_html, re.I) is None)
 
+    # Multi-account report dimension (account field threaded through UI).
+    check("account: filter + tag + CSV column present",
+          'id="accountSel"' in tmpl and "tag account" in tmpl and 'f.account' in tmpl and '["account","Account"]' in tmpl)
+    acc, w = rr.normalize({"findings": [{"id": "A", "severity": "High", "title": "t", "account": "1234567890123456"},
+                                        {"id": "B", "severity": "Low", "title": "t2", "account": "9988776655443322"}]})
+    check("account: valid accounts produce no warning", w == [])
+    _, wbad = rr.normalize({"findings": [{"id": "A", "severity": "High", "title": "t", "account": 12345}]})
+    check("account: non-string account warns", any("account" in x for x in wbad))
+    acc_html = rr.build_html(rr.mask_data(acc), mask_default=True)
+    check("account: UID masked in account-tagged report", "1234567890123456" not in acc_html and "9988776655443322" not in acc_html)
+
 
 # ---------------------------------------------------------------------------
 # mask parity: the in-browser maskText() must match Python mask_value() so the

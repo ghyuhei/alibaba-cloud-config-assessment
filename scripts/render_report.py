@@ -239,6 +239,10 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         if tags is not None and (not isinstance(tags, list) or any(not isinstance(x, str) for x in tags)):
             warnings.append(f"{fid}: tags は文字列配列で指定してください。")
 
+        acct = finding.get("account")
+        if acct is not None and not isinstance(acct, str):
+            warnings.append(f"{fid}: account は文字列(アカウントUID/表示名)で指定してください。")
+
         norm_findings.append(finding)
 
     # Dangling relatedTo (a cross-link to a finding that does not exist).
@@ -401,6 +405,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
   .tag{font-size:11px;color:var(--muted);background:#f0f2f5;border-radius:6px;padding:1px 7px}
   .tag.exposure{background:var(--exposure-bg);color:var(--exposure);font-weight:700}
+  .tag.account{background:#eaf2ff;color:#0b5f99;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .fbody{padding:0 14px 12px 19px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 18px}
   .kv{padding:6px 0;border-top:1px dashed var(--line)}
@@ -465,6 +470,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     <div class="filters">
       <div class="chips" id="sevChips"></div>
       <select id="pillarSel"><option value="">全Pillar</option></select>
+      <select id="accountSel" hidden><option value="">全アカウント</option></select>
       <select id="statusSel"><option value="">全ステータス</option></select>
       <label class="chip"><input type="checkbox" id="expoOnly"> 外部公開のみ</label>
       <button id="quickAction" class="chip" title="Critical/High かつ 未対応/トリアージ中だけを表示">要対応のみ</button>
@@ -578,7 +584,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function saveState(){ try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }catch(e){ if(!storageWarned){ storageWarned=true; toast("注意: ブラウザ保存に失敗しました(容量/権限)。JSON保存をご利用ください"); } } }
 
   // ---- filter state -------------------------------------------------------
-  var filter = {sev:new Set(SEV), pillar:"", status:"", expo:false, q:"", sort:"sev", quick:false};
+  var filter = {sev:new Set(SEV), pillar:"", account:"", status:"", expo:false, q:"", sort:"sev", quick:false};
   var ACTION_STATUSES = {"未対応":1,"トリアージ中":1};  // "要対応のみ" preset
 
   // ---- dashboard ----------------------------------------------------------
@@ -610,6 +616,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
     var labels={security:"セキュリティ",cost:"コスト","best-practice":"ベストプラクティス"};
     Object.keys(counts).sort().forEach(function(k){ var s=ce("span"); var b=ce("b");
       b.textContent=(labels[k]||k)+": "; s.appendChild(b); s.appendChild(document.createTextNode(counts[k]+"件")); bar.appendChild(s); });
+    var accts=new Set(); findings.forEach(function(f){ if(f.account) accts.add(f.account); });
+    if(accts.size>1){ var s=ce("span"); var b=ce("b"); b.textContent="対象アカウント: "; s.appendChild(b);
+      s.appendChild(document.createTextNode(accts.size+"")); bar.appendChild(s); }
   }
   function refreshSevChips(){ var cs=$("sevChips").children;
     for(var i=0;i<cs.length;i++){ cs[i].setAttribute("aria-pressed", filter.sev.has(cs[i].textContent)?"true":"false"); } }
@@ -669,6 +678,12 @@ _TEMPLATE = r"""<!DOCTYPE html>
     });
     var pillars=Array.from(new Set(findings.map(function(f){return f.pillar;}).filter(Boolean))).sort();
     pillars.forEach(function(p){ var o=ce("option"); o.value=p; o.textContent=p; $("pillarSel").appendChild(o); });
+    var accounts=Array.from(new Set(findings.map(function(f){return f.account;}).filter(Boolean))).sort();
+    if(accounts.length>1){
+      var asel=$("accountSel"); asel.hidden=false;
+      accounts.forEach(function(a){ var o=ce("option"); o.value=a; o.textContent=maskText("acct "+a); asel.appendChild(o); });
+      asel.addEventListener("change",function(){ filter.account=this.value; renderFindings(); });
+    }
     STATUSES.forEach(function(s){ var o=ce("option"); o.value=s; o.textContent=s; $("statusSel").appendChild(o); });
     $("pillarSel").addEventListener("change",function(){ filter.pillar=this.value; renderFindings(); });
     $("statusSel").addEventListener("change",function(){ filter.status=this.value; renderFindings(); });
@@ -686,12 +701,13 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function matches(f){
     if(!filter.sev.has(f.severity)) return false;
     if(filter.pillar && f.pillar!==filter.pillar) return false;
+    if(filter.account && String(f.account||"")!==filter.account) return false;
     if(filter.status && entry(f.id).status!==filter.status) return false;
     if(filter.quick && !ACTION_STATUSES[entry(f.id).status]) return false;
     if(filter.expo && f.externalExposure!==true) return false;
     if(filter.q){
       var e=entry(f.id);
-      var hay=[f.id,f.title,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
+      var hay=[f.id,f.title,f.account,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
         f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),
         (f.relatedTo||[]).join(" "),e.comment,e.reviewOwner]
         .filter(Boolean).join(" ").toLowerCase();
@@ -717,6 +733,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     tline.appendChild(ti); tline.appendChild(fid); mid.appendChild(tline);
     var tags=ce("div","tags");
     if(f.externalExposure===true){ var x=ce("span","tag exposure"); x.textContent="外部公開"; tags.appendChild(x); }
+    if(f.account){ var ac=ce("span","tag account"); setText(ac,"acct "+f.account); tags.appendChild(ac); }
     [f.pillar,f.domain].filter(Boolean).forEach(function(v){ var s=ce("span","tag"); s.textContent=v; tags.appendChild(s); });
     (Array.isArray(f.tags)?f.tags:[]).forEach(function(v){ var s=ce("span","tag"); setText(s,v); tags.appendChild(s); });
     var stb=ce("span","st "+(STATUS_CLASS[e.status]||"st-open")); stb.textContent=e.status; stb.id="stb-"+f.id; tags.appendChild(stb);
@@ -811,7 +828,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function csvCell(v){ var s=maskText(v==null?"":String(v)); if(/^[=+\-@\t\r]/.test(s)) s="'"+s;
     return '"'+s.replace(/"/g,'""')+'"'; }
   function exportCsv(){
-    var cols=[["id","ID"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
+    var cols=[["id","ID"],["account","Account"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
       ["externalExposure","ExternalExposure"],["title","Title"],["scope","Scope"],["current","Current"],
       ["expected","Expected"],["gap","Gap"],["risk","Risk"],["remediation","Remediation"],
       ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],["estimatedSavings","EstimatedSavings"]];
@@ -823,7 +840,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     toast("CSVを書き出しました ("+findings.length+"件)"); }
   function findingMarkdown(f){ var e=entry(f.id), md="### ["+f.severity+"] "+f.id+" "+maskText(f.title||"")+"\n\n";
     if(f.externalExposure===true) md+="> ⚠ 外部公開\n\n";
-    [["pillar","Pillar"],["domain","Domain"],["scope","Scope"],["current","Current"],["expected","Expected"],
+    [["account","Account"],["pillar","Pillar"],["domain","Domain"],["scope","Scope"],["current","Current"],["expected","Expected"],
      ["gap","Gap"],["risk","Risk"],["remediation","Remediation"],["validation","Validation"],["owner","Owner"],
      ["confidence","Confidence"],["estimatedSavings","削減見込み"],["source","Source"]].forEach(function(p){
        var v=f[p[0]]; if(v!=null&&v!=="") md+="- **"+p[1]+"**: "+maskText(String(v))+"\n"; });
@@ -840,8 +857,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
     filter.status=""; $("statusSel").value=""; filter.expo=false; $("expoOnly").checked=false; refreshSevChips(); renderFindings();
     toast("要対応(Critical/High × 未着手)のみ表示"); });
   $("resetFilter").addEventListener("click",function(){ filter.sev=new Set(SEV); filter.quick=false; filter.pillar="";
-    filter.status=""; filter.expo=false; filter.q=""; $("pillarSel").value=""; $("statusSel").value=""; $("expoOnly").checked=false;
-    $("search").value=""; refreshSevChips(); renderFindings(); });
+    filter.account=""; filter.status=""; filter.expo=false; filter.q=""; $("pillarSel").value=""; $("accountSel").value="";
+    $("statusSel").value=""; $("expoOnly").checked=false; $("search").value=""; refreshSevChips(); renderFindings(); });
   $("exportJson").addEventListener("click",function(){
     download(JSON.stringify({reportId:REPORT_ID,savedAt:new Date().toISOString(),state:state},null,2),
       "application/json", fname("review.json")); toast("レビュー状態を書き出しました"); });

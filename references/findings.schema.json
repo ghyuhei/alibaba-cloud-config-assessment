@@ -46,6 +46,7 @@
           "severity": {"type": "string", "enum": ["Critical", "High", "Medium", "Low", "Info"]},
           "pillar": {"type": "string", "enum": ["security", "cost", "best-practice"]},
           "domain": {"type": "string"},
+          "account": {"type": "string", "description": "Account UID / display name (multi-account / Resource Directory)"},
           "title": {"type": "string"},
           "scope": {"type": "string"},
           "evidence": {"type": "string"},

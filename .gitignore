@@ -20,6 +20,10 @@ accounts-index.json
 *.annotated.html
 *.public.html
 
+# Dev test deps (jsdom for the report DOM test)
+node_modules/
+package-lock.json
+
 # OS / editor
 .DS_Store
 *.swp

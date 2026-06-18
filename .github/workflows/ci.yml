@@ -39,9 +39,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Install jsdom (for the report DOM test)
+        run: npm install jsdom --no-save
       - name: Byte-compile scripts
         run: python3 -m py_compile scripts/*.py
-      - name: Offline self-test (incl. mask parity + report JS syntax via node)
+      - name: Offline self-test (mask parity, report JS syntax + real DOM render via node/jsdom)
         run: python3 scripts/selftest.py
       - name: Render example report (smoke) + strict quality gate
         run: |

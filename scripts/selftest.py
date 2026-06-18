@@ -316,6 +316,32 @@ def test_collector() -> None:
     check("dry-run: no errors recorded", errs == [])
 
 
+def test_report_dom() -> None:
+    """Render the example and actually execute it in a real DOM (jsdom), asserting
+    no runtime errors on load or after exercising the controls. Skipped (not
+    failed) when node or jsdom is unavailable."""
+    node = shutil.which("node")
+    if not node:
+        print("SKIP: report DOM test (node.js not found)")
+        return
+    example = json.loads((ROOT / "examples" / "findings.example.json").read_text(encoding="utf-8"))
+    data, _ = rr.normalize(example)
+    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as fh:
+        fh.write(rr.build_html(data, mask_default=False))
+        html_path = fh.name
+    try:
+        res = subprocess.run([node, str(ROOT / "scripts" / "dom_test.js"), html_path],
+                             capture_output=True, text=True, timeout=90)
+    finally:
+        os.unlink(html_path)
+    if res.returncode == 2:
+        print("SKIP: report DOM test (jsdom not installed — `npm install jsdom`)")
+        return
+    check("report DOM: renders + interacts with no JS errors", res.returncode == 0)
+    if res.returncode != 0:
+        print("  " + (res.stdout + res.stderr).strip().replace("\n", "\n  "))
+
+
 def _fake_collector(tmp: str, pages: list, extra_args: list[str] | None = None):
     args = ce.parse_args(["--out", tmp, "--regions", "cn-hangzhou", *(extra_args or [])])
     col = ce.Collector(args)
@@ -642,6 +668,8 @@ def main() -> int:
     test_multi_account()
     print("== mask parity (python ⇆ in-browser) ==")
     test_mask_parity()
+    print("== report DOM (jsdom) ==")
+    test_report_dom()
     print("== pagination ==")
     test_pagination()
     print("== collect_evidence ==")

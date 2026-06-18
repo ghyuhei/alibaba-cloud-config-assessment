@@ -15,6 +15,7 @@ raw/
 /*.csv
 errors.json
 manifest.json
+accounts-index.json
 *.review.json
 *.annotated.html
 *.public.html

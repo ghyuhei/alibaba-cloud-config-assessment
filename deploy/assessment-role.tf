@@ -70,7 +70,9 @@ resource "alicloud_ram_role_policy_attachment" "readonly" {
   policy_type = "System"
 }
 
+data "alicloud_caller_identity" "current" {}
+
 output "assessment_role_arn" {
-  value       = "acs:ram::<this-member-uid>:role/${alicloud_ram_role.assessment.name}"
-  description = "Pass the role name to collect_evidence.py --assume-role-name."
+  value       = "acs:ram::${data.alicloud_caller_identity.current.account_id}:role/${alicloud_ram_role.assessment.name}"
+  description = "Role ARN in this member account. Pass the role NAME to collect_evidence.py --assume-role-name."
 }

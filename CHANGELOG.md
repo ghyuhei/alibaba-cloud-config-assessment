@@ -18,8 +18,14 @@ Resource Directory（マルチアカウント）を一級市民に。`schemaVers
 - **レポートのアカウント次元**: finding の `account` でアカウントのタグ・絞り込み・件数集計(Wiz風のアカウント横断ビュー)。CSV/検索/Markdown/マスクに反映。
 - `references/attack-paths.md` に **AP-8(管理/委任アカウント侵害 → RD全体掌握)** を追加。
 
+### Added — マルチアカウントの仕上げ
+- **保存出力の秘匿強化**: stderr/stdout から現在の assumed-session secret/token を**完全一致で除去**(誤って評価対象の AccessKey ID を消さない)。`MasterAccountId` の nested/flat 両対応バグ修正。
+- **カバレッジバナー**: `findings.json` の `coverage`(評価済み/全アカウント・未評価一覧)をレポート先頭に警告表示。**部分スキャンを完全と誤認させない**。
+- **`deploy/`**: クロスアカウント読み取りロールの Terraform(alicloud)+ 信頼ポリシーJSON + 展開手順。`--rd-assess-members` の前提ロールをワンステップで用意(最小権限の読み取り専用、AdministratorAccess不要)。
+- **`accounts-index.json`**: コレクタ→レポートの橋渡し。各メンバーの結果・raw配置・`coverage` への転記ヒントを出力。各 finding を `account` でタグ付けする運用を SKILL に明記。
+
 ### Tooling
-- 自己テスト 143 → 164(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch/per-member-error隔離)、Control Policy attachment、account次元)。CIの dry-run ゲートを `--rd-assess-members` に拡張。スクリプト `__version__` 1.2.0。
+- 自己テスト 143 → 182(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch/per-member-error隔離)、secret scrub、Control Policy attachment、account次元、coverage、deployテンプレート、accounts-index)。CIの dry-run ゲートを `--rd-assess-members` に拡張。スクリプト `__version__` 1.2.0。
 
 ## [1.1.0] - 2026-06-18
 

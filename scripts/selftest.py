@@ -595,6 +595,27 @@ def test_multi_account() -> None:
 
     check("coverage: banner caps long unassessed list", "slice(0,12)" in rr._TEMPLATE and "…他" in rr._TEMPLATE)
 
+    # ----- I) cross-account rollup (widespread misconfig view) -----
+    tmpl = rr._TEMPLATE
+    check("rollup: renderer + panel present", "function renderRollup" in tmpl and 'id="rollupPanel"' in tmpl)
+    check("rollup: findingType in search + CSV", "f.findingType" in tmpl and '["findingType","FindingType"]' in tmpl)
+    ft, wft = rr.normalize({"findings": [
+        {"id": "A", "severity": "Critical", "title": "t", "account": "1111111111111111", "findingType": "oss-public"},
+        {"id": "B", "severity": "High", "title": "t", "account": "2222222222222222", "findingType": "oss-public"},
+        {"id": "C", "severity": "Low", "title": "t", "account": "2222222222222222", "findingType": "sg-open"}]})
+    check("rollup: findingType passes validation", wft == [])
+    _, wftb = rr.normalize({"findings": [{"id": "A", "severity": "High", "title": "t", "findingType": 5}]})
+    check("rollup: non-string findingType warns", any("findingType" in x for x in wftb))
+    # Replicate the grouping logic to assert "oss-public spans 2 accounts".
+    groups: dict = {}
+    for f in ft["findings"]:
+        k = f.get("findingType")
+        if not k:
+            continue
+        groups.setdefault(k, set()).add(f.get("account"))
+    check("rollup: oss-public spans 2 accounts", len(groups["oss-public"]) == 2)
+    check("rollup: sg-open spans 1 account", len(groups["sg-open"]) == 1)
+
 
 def test_deploy_templates() -> None:
     tp = json.loads((ROOT / "deploy" / "trust-policy.json").read_text(encoding="utf-8"))

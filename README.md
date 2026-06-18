@@ -152,6 +152,7 @@ python3 "$SKILL/scripts/collect_evidence.py" \
 - **複合リスク / attack path**: `relatedTo` を持つfindingは関連findingへの相互リンクを表示(外部公開×過剰権限などの組み合わせを追跡)。
 - **フィルタ/並び替え**: severity、pillar、**アカウント**(マルチアカウント時のみ表示)、ステータス、外部公開のみ、**「要対応のみ」(Critical/High×未着手)**、**条件クリア**、検索、並び替え(severity/ステータス/ID)。
 - **マルチアカウント(Resource Directory)**: findingに `account` を付けると、アカウントのタグ表示・アカウント絞り込み・対象アカウント数の集計ができる(Wiz風のアカウント横断ビュー)。アカウントUIDはマスク対象。
+- **横断サマリ(影響アカウント数)**: findingに `findingType`(安定slug)を付けると、同一設定不備を複数アカウントでまとめ「この設定はNアカウントに影響」をダッシュボードに表示。クリックで該当findingを絞り込み(広く効く是正を優先するため)。
 - **Pillar内訳**: セキュリティ/コスト/ベストプラクティスの件数をダッシュボードに表示。
 - **公開用マスク**: 公網IP/AccessKey/UID/メールを表示上マスク(真の秘匿は `--mask`)。
 - **印刷 / PDF**: 印刷用CSSで操作UIを隠し、全findingを展開。

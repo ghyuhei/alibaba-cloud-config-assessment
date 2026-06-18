@@ -250,6 +250,10 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         if acct is not None and not isinstance(acct, str):
             warnings.append(f"{fid}: account は文字列(アカウントUID/表示名)で指定してください。")
 
+        ftype = finding.get("findingType")
+        if ftype is not None and not isinstance(ftype, str):
+            warnings.append(f"{fid}: findingType は文字列(横断集約用のslug)で指定してください。")
+
         norm_findings.append(finding)
 
     # Dangling relatedTo (a cross-link to a finding that does not exist).
@@ -439,6 +443,10 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .mini:hover{border-color:var(--accent)}
   #pillarBar{padding:0 0 6px}
   #pillarBar b{color:var(--ink)}
+  .rollrow{display:flex;gap:10px;align-items:center;padding:6px 4px;border-top:1px dashed var(--line);cursor:pointer}
+  .rollrow:hover{background:#f7f9fc}
+  .rolltype{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+  .rollcount{margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap}
   .empty{color:var(--muted);text-align:center;padding:30px}
   footer{color:var(--muted);font-size:11px;padding:18px 20px;max-width:1100px;margin:0 auto}
   .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;
@@ -477,6 +485,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   <div class="meta" id="pillarBar"></div>
   <div class="panel" id="progressPanel" hidden></div>
   <div class="panel" id="summaryPanel" hidden><h2>エグゼクティブサマリ</h2><div id="summaryBody"></div></div>
+  <div class="panel" id="rollupPanel" hidden></div>
 
   <div class="panel" id="filterPanel">
     <div class="filters">
@@ -653,6 +662,32 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(el.scrollIntoView) el.scrollIntoView({behavior:"smooth",block:"start"});
     var head=el.children&&el.children[0]; if(head&&head.focus) head.focus();
   }
+  function renderRollup(){
+    var panel=$("rollupPanel"); if(!panel) return;
+    var accts={}; findings.forEach(function(f){ if(f.account) accts[f.account]=1; });
+    var typed=findings.filter(function(f){ return f.findingType; });
+    if(Object.keys(accts).length<2 || !typed.length){ panel.hidden=true; return; }
+    panel.hidden=false; panel.textContent="";
+    var h=ce("h2"); h.textContent="横断サマリ: 影響の広い設定(アカウント横断)"; panel.appendChild(h);
+    var groups={};
+    typed.forEach(function(f){ var k=String(f.findingType);
+      if(!groups[k]) groups[k]={type:k,accts:{},count:0,sev:"Info"};
+      var g=groups[k]; if(f.account) g.accts[f.account]=1; g.count++;
+      if(SEV_RANK[f.severity]<SEV_RANK[g.sev]) g.sev=f.severity; });
+    var rows=Object.keys(groups).map(function(k){ var g=groups[k]; g.nAcct=Object.keys(g.accts).length; return g; });
+    rows.sort(function(a,b){ return (b.nAcct-a.nAcct)||(SEV_RANK[a.sev]-SEV_RANK[b.sev])||(b.count-a.count); });
+    rows.forEach(function(g){ var row=ce("div","rollrow");
+      var badge=ce("span","badge sev-"+g.sev); badge.textContent=g.sev; row.appendChild(badge);
+      var t=ce("span","rolltype"); setText(t,g.type); row.appendChild(t);
+      var c=ce("span","rollcount"); c.textContent=g.nAcct+" アカウント / "+g.count+"件"; row.appendChild(c);
+      row.setAttribute("role","button"); row.setAttribute("tabindex","0");
+      row.title="クリックでこの設定の finding を絞り込み";
+      function go(){ filter.q=g.type.toLowerCase(); $("search").value=g.type; renderFindings();
+        var host=$("findings"); if(host.scrollIntoView) host.scrollIntoView({block:"start"}); }
+      row.addEventListener("click",go);
+      row.addEventListener("keydown",function(e){ if(e.key==="Enter"||e.key===" "){ if(e.preventDefault)e.preventDefault(); go(); } });
+      panel.appendChild(row); });
+  }
   function renderCoverage(){
     var c=DATA.coverage||{}, host=$("coverageBanner"); host.textContent="";
     var total=c.accountsTotal, assessed=c.accountsAssessed;
@@ -739,7 +774,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(filter.expo && f.externalExposure!==true) return false;
     if(filter.q){
       var e=entry(f.id);
-      var hay=[f.id,f.title,f.account,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
+      var hay=[f.id,f.title,f.account,f.findingType,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
         f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),
         (f.relatedTo||[]).join(" "),e.comment,e.reviewOwner]
         .filter(Boolean).join(" ").toLowerCase();
@@ -860,7 +895,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function csvCell(v){ var s=maskText(v==null?"":String(v)); if(/^[=+\-@\t\r]/.test(s)) s="'"+s;
     return '"'+s.replace(/"/g,'""')+'"'; }
   function exportCsv(){
-    var cols=[["id","ID"],["account","Account"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
+    var cols=[["id","ID"],["account","Account"],["findingType","FindingType"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
       ["externalExposure","ExternalExposure"],["title","Title"],["scope","Scope"],["current","Current"],
       ["expected","Expected"],["gap","Gap"],["risk","Risk"],["remediation","Remediation"],
       ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],["estimatedSavings","EstimatedSavings"]];
@@ -913,7 +948,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- init ---------------------------------------------------------------
   if(masking) document.body.classList.add("maskon");
   $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
-  renderCoverage(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
+  renderCoverage(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); renderRollup(); buildFilters(); renderFindings();
   // Deep-link: open directly at a finding when the URL carries #f-<id>.
   if(location.hash){ var hel=document.getElementById(location.hash.slice(1)); if(hel&&hel.scrollIntoView) hel.scrollIntoView({block:"start"}); }
 })();

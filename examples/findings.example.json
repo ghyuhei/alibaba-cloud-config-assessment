@@ -35,7 +35,7 @@
   "findings": [
     {
       "id": "EXPOSURE-001", "severity": "Critical", "pillar": "security", "domain": "external-exposure",
-      "account": "1234567890123456",
+      "account": "1234567890123456", "findingType": "oss-public-bucket",
       "title": "OSSバケットが匿名書き込み可能 (public-read-write)",
       "scope": "acct 1234567890123456 / oss://example-prod-assets",
       "evidence": "ossutil stat oss://example-prod-assets → ACL=public-read-write; Block Public Access=未設定",
@@ -54,7 +54,7 @@
     },
     {
       "id": "EXPOSURE-002", "severity": "Critical", "pillar": "security", "domain": "external-exposure",
-      "account": "2233445566778899",
+      "account": "2233445566778899", "findingType": "db-public-no-auth",
       "title": "Redis が公網接続 + 0.0.0.0/0 ホワイトリスト + 免密",
       "scope": "acct 1234567890123456 / r-kvstore (cn-hangzhou)",
       "current": "公網エンドポイント有効、ホワイトリスト=0.0.0.0/0、パスワード免除(免密)",
@@ -68,7 +68,7 @@
     },
     {
       "id": "EXPOSURE-003", "severity": "High", "pillar": "security", "domain": "external-exposure",
-      "account": "2233445566778899",
+      "account": "2233445566778899", "findingType": "sg-open-mgmt-port",
       "title": "安全组が 0.0.0.0/0 で SSH(22) を全開放",
       "scope": "acct 1234567890123456 / sg-xxxx (ap-southeast-1) → 8 instances",
       "current": "SourceCidrIp=0.0.0.0/0, Port=22, Policy=Accept",

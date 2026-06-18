@@ -565,6 +565,36 @@ def test_multi_account() -> None:
     check("index: assessed = management + assessed members", hint["accountsAssessed"] == 2)
     check("index: unassessed members listed", set(hint["unassessedAccounts"]) == {"2002", "2003"})
 
+    # ----- H) permission-denied reads become coverage gaps (honesty) -----
+    tmpP = tempfile.mkdtemp(prefix="ali-perm-")
+    colP = ce.Collector(ce.parse_args(["--out", tmpP, "--regions", "cn-hangzhou"]))
+    orig = ce.subprocess.run
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+        returncode=1, stdout="", stderr="Forbidden.RAM: You are not authorized")
+    try:
+        colP.run_aliyun("ecs/security-groups/cn-hangzhou", "ecs", "DescribeSecurityGroups")
+        colP.run_aliyun("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances")  # same scope
+    finally:
+        ce.subprocess.run = orig
+    check("perm: denied reads counted per scope", colP._perm_denied.get("(management)") == 2)
+    colP._finalize()
+    pgaps = [g for g in colP.coverage_gaps if g.get("reason") == "permission-denied"]
+    check("perm: one deduped coverage gap per scope", len(pgaps) == 1 and pgaps[0]["deniedReads"] == 2)
+    mP = json.loads((pathlib.Path(tmpP) / "manifest.json").read_text(encoding="utf-8"))
+    check("perm: coverageComplete=false when reads blocked", mP["coverageComplete"] is False)
+
+    tmpE = tempfile.mkdtemp(prefix="ali-ene-")
+    colE = ce.Collector(ce.parse_args(["--out", tmpE, "--regions", "cn-hangzhou"]))
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+        returncode=1, stdout="", stderr="EntityNotExist.Service: not enabled")
+    try:
+        colE.run_aliyun("config/rules/cn-hangzhou", "config", "ListConfigRules")
+    finally:
+        ce.subprocess.run = orig
+    check("perm: EntityNotExist is NOT a permission gap (service simply off)", colE._perm_denied == {})
+
+    check("coverage: banner caps long unassessed list", "slice(0,12)" in rr._TEMPLATE and "…他" in rr._TEMPLATE)
+
 
 def test_deploy_templates() -> None:
     tp = json.loads((ROOT / "deploy" / "trust-policy.json").read_text(encoding="utf-8"))

@@ -217,7 +217,7 @@ aliyun ram ListUsers --Marker <marker>
 
 ## 失敗時の扱い
 
-- `Forbidden.RAM` / `NoPermission` / `Forbidden`: 権限不足。必要な読み取りポリシー/アカウントを明記し `EVIDENCE-*`。「問題なし」と読み替えない。
+- `Forbidden.RAM` / `NoPermission` / `Forbidden`: 権限不足。必要な読み取りポリシー/アカウントを明記し `EVIDENCE-*`。「問題なし」と読み替えない。**コレクタは権限不足の読み取りを scope ごとに `manifest.json` の `coverageGaps`(`permission-denied`)として自動記録し、`coverageComplete` を false にする**(権限で塞がれた範囲を「完全」と言わない)。`EntityNotExist` 等(サービス未有効)とは区別する。
 - `InvalidRegionId` / エンドポイント解決失敗: region/partition違い、または当該regionでサービス未提供。
 - `<Action> not found` / `unknown` : CLIメタデータ未対応 or Action名違い → API Explorerで正名確認。CLIバージョンを証跡化。
 - `EntityNotExist.*` / `ResourceNotFound`: サービス未有効 or ID違い。未有効と未提供を分ける。

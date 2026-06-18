@@ -665,7 +665,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
       ? "評価カバレッジ: "+assessed+" / "+total+" アカウント" : "評価カバレッジに注意";
     div.appendChild(b);
     if(unassessed.length){ var s=ce("span");
-      setText(s," — 未評価 "+unassessed.length+"件: "+unassessed.map(function(x){return maskText(String(x));}).join(", ")); div.appendChild(s); }
+      var shown=unassessed.slice(0,12).map(function(x){return maskText(String(x));}).join(", ");
+      var extra=unassessed.length>12 ? (" …他"+(unassessed.length-12)+"件") : "";
+      setText(s," — 未評価 "+unassessed.length+"件: "+shown+extra); div.appendChild(s); }
     if(c.notes){ var n=ce("div"); n.style.marginTop="6px"; setText(n,c.notes); div.appendChild(n); }
     if(incomplete){ var w=ce("div"); w.style.marginTop="4px"; w.style.fontSize="12px";
       w.textContent="未評価範囲は「問題なし」ではありません(EVIDENCE扱い)。"; div.appendChild(w); }

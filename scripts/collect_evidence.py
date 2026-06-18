@@ -72,6 +72,14 @@ RETRYABLE_RE = re.compile(
     r"SDK\.ServerUnreachable|i/o timeout|connection reset|Client\.Timeout",
     re.IGNORECASE,
 )
+# A read blocked by permissions means "we could not see this", which is a COVERAGE
+# gap (not 'clean') — distinct from EntityNotExist/ResourceNotFound which mean the
+# resource/service genuinely is not configured.
+PERMISSION_DENIED_RE = re.compile(
+    r"Forbidden|NoPermission|AccessDenied|NotAuthorized|InvalidAccessKeyId|"
+    r"\bUnauthorized\b|STS\.Forbidden|Forbidden\.RAM",
+    re.IGNORECASE,
+)
 # ossutil read-only subcommands we are willing to run.
 OSSUTIL_READONLY = {"ls", "stat", "bucket-policy"}
 
@@ -196,6 +204,9 @@ class Collector:
         self.advisories: list[str] = []
         # Per-member-account collection outcome (multi-account / Resource Directory).
         self.accounts: list[dict[str, Any]] = []
+        # Count of permission-denied reads per scope (deduped into one coverage gap
+        # per scope at finalize, so a no-perms account doesn't flood the gap list).
+        self._perm_denied: dict[str, int] = {}
         # RD targets (root + folders) discovered during recursion, for Control
         # Policy attachment evidence (where guardrails actually apply).
         self._cp_targets: list[str] = []
@@ -302,6 +313,10 @@ class Collector:
                               "returncode": proc.returncode, "ok": record["ok"]})
         if not record["ok"]:
             self.errors.append({k: record[k] for k in ("label", "product", "action", "region", "stderr")})
+            # A permission-blocked read = "we couldn't see this" = coverage gap.
+            if PERMISSION_DENIED_RE.search(record["stderr"]):
+                scope = self._scope or "(management)"
+                self._perm_denied[scope] = self._perm_denied.get(scope, 0) + 1
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
         return data
 
@@ -778,6 +793,15 @@ class Collector:
         if isinstance(arn, str) and re.search(r":root\b|:root$", arn):
             self.advisories.append(
                 "caller principal appears to be ROOT (主账号). Use a read-only RAM user/role or STS, not root.")
+        # One coverage gap per scope with permission-denied reads (so coverageComplete
+        # cannot say 'complete' while reads were blocked, without flooding the list).
+        for scope, count in sorted(self._perm_denied.items()):
+            self.coverage_gaps.append({
+                "label": f"{scope}/permissions", "reason": "permission-denied", "scope": scope,
+                "deniedReads": count,
+                "detail": f"{count} read(s) in {scope} were permission-denied (Forbidden/NoPermission). "
+                          "That scope is partly UNASSESSED — treat as EVIDENCE-*, grant read access and re-run.",
+            })
         self.save("manifest.json", {
             "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
             "toolVersion": __version__,

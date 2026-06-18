@@ -2,8 +2,9 @@
 
 ## このツール自身の安全姿勢
 
-- **読み取り専用**: `collect_evidence.py` は `Describe`/`List`/`Get`/`Query`/`Head` 以外のActionを起動時レジストリ検証と各呼び出しの双方で拒否する。`ossutil` は読み取りサブコマンドのみ。クラウドリソースを変更しない。
-- **資格情報を渡さない**: `aliyun` CLIプロファイル経由で認証し、AccessKeyをコマンドライン引数やログに出さない。
+- **読み取り専用**: `collect_evidence.py` は `Describe`/`List`/`Get`/`Query`/`Head` 以外のActionを起動時レジストリ検証と各呼び出しの双方で拒否する。唯一の例外はクロスアカウント収集用の `AssumeRole`(リソースを変更しない**認証**操作)で、assume後の各APIは引き続き読み取り専用に限定される。`ossutil` は読み取りサブコマンドのみ。クラウドリソースを変更しない。
+- **資格情報を渡さない / ディスクに残さない**: `aliyun` CLIプロファイル(または `--rd-assess-members` 時の assumed-role 一時認証情報を**環境変数経由**)で認証し、AccessKey/STSトークンをコマンドライン引数やログに出さない。AssumeRole応答(一時secret/token)は保存時に**マスク**され、ディスクに書かれない。
+- **クロスアカウントの最小権限**: 横断評価に使うロールは**最小権限の読み取り専用**を推奨し、assume可能元を評価アカウントに限定する。AssumeRole先の identity を毎回検証し、想定外アカウントに解決した場合はデータ誤帰属を避けてスキップする。
 - **完全オフラインHTML**: レポートは外部リソース(CDN/フォント/解析/ネットワーク)を一切読み込まない。`<meta>` CSP(`default-src 'none'; connect-src 'none'`)で送信も抑止。`file://`・エアギャップで動作する。
 - **XSS安全**: finding文字列は `<script type=application/json>` にユニコードエスケープして埋め込み、描画は `textContent` のみ(`innerHTML` 不使用)。
 - **CSVインジェクション対策**: CSV出力時、`=`/`+`/`-`/`@`/TAB/CR で始まるセルを無害化する。

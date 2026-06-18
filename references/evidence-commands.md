@@ -69,6 +69,31 @@ aliyun resourcemanager ListDelegatedServicesForAccount --AccountId <id>  # 要�
 - folder付与のControl Policyは配下に継承される。`ListControlPolicyAttachmentsForTarget`(コレクタが root/folder/各アカウントで収集)で**実際にどこに付いているか**を確認し、継承込みで有効上限を評価する。**機能が無効(`GetControlPolicyEnablementStatus`)なら、いくらポリシーがあってもガードレールは効いていない。**
 - 管理アカウントにはControl Policyが効かない前提で抜け道を見る。委任管理(`ListDelegatedAdministrators`)が監査/セキュリティアカウントに寄っているか、管理アカウント依存になっていないかを見る。
 
+### クロスアカウント収集（メンバーの実設定を見る）
+
+RD構造だけでなく**各メンバーの実際の設定**を評価するには、管理/委任アカウントの認証から各メンバーへ `AssumeRole` する。`collect_evidence.py --rd-assess-members` が自動化する(`raw/accounts/<uid>/`)。手動なら:
+
+```bash
+# 1) メンバー一覧(確認済)
+aliyun resourcemanager ListAccounts
+# 2) 各メンバーへ読み取りロールをAssumeRole(認証。確認済: STS AssumeRole)
+aliyun sts AssumeRole --RoleArn acs:ram::<member-uid>:role/<readonly-role> --RoleSessionName alicloud-assess
+# 3) 返ってきた一時認証情報を環境変数に入れて、当該メンバーで読み取り専用収集
+export ALIBABA_CLOUD_ACCESS_KEY_ID=...      # AssumeRole応答のAccessKeyId
+export ALIBABA_CLOUD_ACCESS_KEY_SECRET=...  # 〃 AccessKeySecret（ログ/履歴に残さない）
+export ALIBABA_CLOUD_SECURITY_TOKEN=...     # 〃 SecurityToken
+aliyun sts GetCallerIdentity                # ★必ず想定アカウントに解決するか検証(誤帰属防止)
+aliyun ecs DescribeSecurityGroups --RegionId <r>   # 以降は通常の読み取り専用収集
+```
+
+読み解き / 注意:
+
+- **AssumeRoleは認証であり変更操作ではない**。assume後も収集は `Describe/List/Get/Query/Head` に限定する。
+- 一時認証情報は**環境変数**で渡し、コマンドライン・履歴・ファイルに残さない。`unset` で後始末する。
+- **identityを必ず検証**する。env認証が効かず既定プロファイル(管理アカウント)で動くと、別アカウントのデータを誤って当該メンバーに帰属させる。`GetCallerIdentity` の `AccountId` が一致しなければそのメンバーは未評価扱い(`EVIDENCE-*`)。
+- assume できないメンバー(ロール未展開/権限不足)は「問題なし」ではなく**未評価**(`EVIDENCE-*`)。
+- 評価ロールは**最小権限の読み取り専用**にし、assume 可能元を評価アカウントに限定する。`ResourceDirectoryAccountAccessRole` は AdministratorAccess なので、可能なら専用の読み取りロールを使う。
+
 ## 3. ネットワーク露出（regionごと, product `ecs`/`vpc`/`slb`/`alb`/`nlb`/`eipanycast`）
 
 ```bash

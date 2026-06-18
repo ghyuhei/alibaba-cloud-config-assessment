@@ -3,6 +3,24 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.2.0] - 2026-06-19
+
+Resource Directory（マルチアカウント）を一級市民に。`schemaVersion` は `1.0` のまま後方互換（`account` は任意フィールド追加）。
+
+### Added — マルチアカウント収集（最大の機能追加）
+- **`--rd-assess-members`**: RDの全メンバーアカウントを `AssumeRole` で横断し、各メンバーの実設定(外部公開・RAM・regional posture)を `raw/accounts/<uid>/` に読み取り専用で収集。従来は管理アカウント自身の設定しか見えていなかった。
+  - **AssumeRole は非変更の認証操作**として明示的に許可し、assume後の各APIは引き続き読み取り専用ガードの対象。
+  - 一時認証情報は**環境変数経由**でのみ渡し、コマンドライン・ログ・ディスクに残さない(AssumeRole応答は保存時にマスク)。
+  - assume先の **identity を毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化。
+  - 評価不能なメンバーは `coverageGaps` と `manifest.json` の `memberAccounts[]` に記録(「問題なし」と扱わない)。
+  - `--assume-role-name`(既定 `ResourceDirectoryAccountAccessRole`／最小権限の読み取りロール推奨)、`--role-session-name`、`--max-rd-accounts`。
+- **Control Policy ガードレールの可視化**: `GetControlPolicyEnablementStatus`(有効/無効)、System+Custom ポリシー、`ListControlPolicyAttachmentsForTarget`(root/folder/各アカウントのアタッチ=どこに効くか)、`ListDelegatedAdministrators`(委任管理)を収集。`--max-cp-targets`。
+- **レポートのアカウント次元**: finding の `account` でアカウントのタグ・絞り込み・件数集計(Wiz風のアカウント横断ビュー)。CSV/検索/Markdown/マスクに反映。
+- `references/attack-paths.md` に **AP-8(管理/委任アカウント侵害 → RD全体掌握)** を追加。
+
+### Tooling
+- 自己テスト 143 → 163(AssumeRole の secret-never-on-disk、メンバー反復(skip/assume-fail/identity-mismatch)、Control Policy attachment、account次元)。スクリプト `__version__` 1.2.0。
+
 ## [1.1.0] - 2026-06-18
 
 シニアセキュリティレビューに基づく機能・非機能の全面強化。`schemaVersion` は `1.0` のまま後方互換。

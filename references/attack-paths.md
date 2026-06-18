@@ -57,6 +57,12 @@
 - 連鎖: custom image/snapshot を public または広範cross-account共有(`EXPOSURE-`) → イメージ内の AK・ソース・データが第三者に渡る → AP-3 へ接続。
 - 評価: 機微を含む公開共有 = **High〜Critical**。
 
+### AP-8: 管理/委任アカウント → Resource Directory 全体の掌握（クロスアカウント）
+- 連鎖: 管理アカウント(または広範な委任管理アカウント)の侵害(root AK=AP-4、過剰権限ユーザー=AP-3) → 各メンバーへ `AssumeRole`(例: `ResourceDirectoryAccountAccessRole`=AdministratorAccess)→ **全メンバーアカウントを制御**。Control Policyは管理アカウントに効かないため歯止めにならない。
+- 見るもの: 管理アカウントのroot AK/MFA/高権限ユーザー(`RAM-`)、各メンバーの広範trust(`ResourceDirectoryAccountAccessRole` 等の assume 可能元と権限)、委任管理の集中度(`RD-`)、Control Policy enablement とアタッチ(`CP-`)。
+- 評価: 管理/委任アカウントの侵害は**RD全体に波及**するため、その経路上の弱点(root AK・MFA欠落・過剰委任・無効なControl Policy)は単発より高く、原則 **High〜Critical**。
+- 補足: 評価用ロールも例外ではない。横断評価のために配るロールは**最小権限の読み取り専用**にし、assume 可能元を評価アカウントに限定する(広いtrustのadminロールを各メンバーに残さない)。
+
 ---
 
 ## レポートへの落とし込み

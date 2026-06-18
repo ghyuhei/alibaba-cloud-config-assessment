@@ -119,7 +119,20 @@ Expected stateが確定できない場合は、findingではなく `Assumption` 
 - 管理アカウント依存が最小化されているか。
 - 不要な信頼サービスや退役済み委任が残っていないか。
 
-注: 委任管理一覧のAction名は `要API Explorer確認`(Resource Management)。`RegisterDelegatedAdministrator`(書き込み)は実行しない。
+注: 委任管理一覧は `ListDelegatedAdministrators`(コレクタが収集)。`RegisterDelegatedAdministrator`(書き込み)は実行しない。
+
+### RD-04: クロスアカウントのアクセスロール（評価経路でもある）
+
+確認すること:
+
+- 各メンバーに存在する**管理アカウントから assume 可能なロール**(RD作成アカウントの既定 `ResourceDirectoryAccountAccessRole` は AdministratorAccess)。trust元が管理アカウントだけか、広すぎないか。
+- この経路自体が attack path(`attack-paths.md` AP-8: 管理/委任アカウント侵害 → 全メンバー掌握)。評価のために配るロールも**最小権限の読み取り専用**にし、assume 可能元を評価アカウントに限定する。
+- マルチアカウント評価では、各メンバーの所見に `account` を付け、未評価メンバー(AssumeRole不能)を `EVIDENCE-*` として残す(`coverageGaps`/`manifest.json` の `memberAccounts[]`)。
+
+問題例:
+
+- 全メンバーに AdministratorAccess の広trustロールが残存し、管理アカウント侵害が直ちに全環境侵害になる。
+- 一部メンバーが評価不能(ロール未展開)なのに「問題なし」と報告されている。
 
 ### RD-03: 人のアクセス（CloudSSO / 多账号 SSO）
 

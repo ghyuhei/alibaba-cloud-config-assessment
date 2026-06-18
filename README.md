@@ -104,11 +104,31 @@ python3 "$SKILL/scripts/render_report.py" "$SKILL/examples/findings.example.json
 Resource Directoryが有効な環境では、Claudeは次を区別して評価する。
 
 - **管理アカウント vs メンバーアカウント**の視点。管理アカウントの常用は避けるべき。
-- **Control Policy(访问控制策略)**: 権限の上限(境界)。folderに付けると配下に継承。権限付与ではない。
-- **委任管理(delegated admin)**: ActionTrail / Cloud Config / Security Center をセキュリティ/監査アカウントへ委任しているか。
+- **Control Policy(访问控制策略)**: 権限の上限(境界)。folderに付けると配下に継承。権限付与ではない。**機能が有効か**(`GetControlPolicyEnablementStatus`)と**どこに付いているか**(`ListControlPolicyAttachmentsForTarget`)まで見る。
+- **委任管理(delegated admin)**: ActionTrail / Cloud Config / Security Center をセキュリティ/監査アカウントへ委任しているか(`ListDelegatedAdministrators`)。
 - **集約**: ActionTrailのマルチアカウントtrail、Cloud Configのアカウントグループ(account group)による集約コンプライアンス。
 
-`collect_evidence.py --include-rd-members` でメンバー一覧・Configアカウントグループも収集する(管理/委任アカウントの権限が必要)。
+### 全アカウントの実設定を評価する（`--rd-assess-members`）
+
+`--include-rd-members` は**RDの構造**(メンバー一覧・folder・Control Policy・委任・集約)を収集する。
+**各メンバーの実際のセキュリティ設定**(外部公開・RAM・暗号化など)まで評価するには `--rd-assess-members` を使う。
+
+```bash
+# 管理/委任アカウントの読み取り認証で、全メンバーをAssumeRoleして横断収集
+python3 "$SKILL/scripts/collect_evidence.py" \
+  --profile mgmt-ro --partition international --all-regions \
+  --rd-assess-members --assume-role-name ReadOnlyAuditRole \
+  --include-oss --out ./alicloud-evidence
+```
+
+- 各メンバーに `sts AssumeRole` し、`raw/accounts/<uid>/` 配下に読み取り専用で収集する。**AssumeRoleは認証であり、収集する各APIは引き続き読み取り専用に限定**される。
+- 一時認証情報は**環境変数経由**で渡し、コマンドラインにもディスクにも残さない(AssumeRole応答は保存時にマスク)。
+- AssumeRole先の identity を**毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化する。
+- 評価できなかったメンバー(AssumeRole失敗・権限不足)は `coverageGaps` に記録され、**「問題なし」とは扱わない**。`manifest.json` の `memberAccounts[]` に各アカウントの結果が出る。
+
+**必要なRBAC**: 管理アカウントまたは委任管理アカウントの**読み取り権限** + 各メンバーに assume できる**読み取り専用ロール**。RD内で**作成**したアカウントには既定で `ResourceDirectoryAccountAccessRole`(管理アカウントから assume 可、ただしAdministratorAccess)が存在するが、**評価には最小権限の読み取り専用ロールを各アカウントへ展開し `--assume-role-name` で指定することを推奨**する。**招待**で参加したアカウントには既定ロールが無いため、読み取りロールの用意が必要。
+
+レポート側では各findingに `account` を付ければ、アカウントのタグ・絞り込み・件数集計ができる(「HTMLレポートの使い方」参照)。
 
 ---
 

@@ -513,6 +513,29 @@ def test_multi_account() -> None:
     col3._expand_control_policy_attachments()
     check("cp-attach: covers folders + accounts", set(seen_targets) == {"r-root", "fd-1", "2001", "2002"})
 
+    # ----- E) secret scrubbing of saved text (exact-match, evidence-safe) -----
+    colS = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-scrub-")]))
+    colS._cred_env = {"ALIBABA_CLOUD_ACCESS_KEY_SECRET": "SuperSecretValue12345",
+                      "ALIBABA_CLOUD_SECURITY_TOKEN": "STS.TokTokTok99999"}
+    check("scrub: active secret redacted", "SuperSecretValue12345" not in colS._scrub_secrets("e SuperSecretValue12345 x"))
+    check("scrub: active token redacted", "STS.TokTokTok99999" not in colS._scrub_secrets("t STS.TokTokTok99999"))
+    check("scrub: legit AccessKey ID untouched (not the exact secret)",
+          colS._scrub_secrets("assessing AK LTAI5tAbcdefGH") == "assessing AK LTAI5tAbcdefGH")
+    colNone = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-scrub2-")]))
+    check("scrub: no assumed creds -> text unchanged", colNone._scrub_secrets("LTAI5tKeepMe") == "LTAI5tKeepMe")
+
+    # ----- F) nested MasterAccountId is handled (master excluded) -----
+    colN = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-master-"),
+                                       "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    colN.save("raw/resourcedirectory/get.json", {"data": {"ResourceDirectory": {"MasterAccountId": "5000"}}})
+    colN.save("raw/identity/caller-identity.json", {"data": {"AccountId": "5000"}})
+    colN.save("raw/resourcedirectory/accounts.json",
+              {"data": {"Accounts": {"Account": [{"AccountId": "5000", "Status": "CreateSuccess"}]}}})
+    colN.run_aliyun = lambda *a, **k: {}  # type: ignore[method-assign]
+    colN._assume_role = lambda uid, role: {"x": "y"}  # type: ignore[method-assign]
+    colN._collect_members()
+    check("master (nested MasterAccountId) excluded from member sweep", colN.accounts == [])
+
 
 def main() -> int:
     print("== render_report ==")

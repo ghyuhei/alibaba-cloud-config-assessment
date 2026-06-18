@@ -286,7 +286,7 @@ class Collector:
 
         record["returncode"] = proc.returncode
         record["attempts"] = attempts
-        record["stderr"] = (proc.stderr or "").strip()[:4000]
+        record["stderr"] = self._scrub_secrets((proc.stderr or "").strip()[:4000])
         record["ok"] = proc.returncode == 0
 
         data: Any = {}
@@ -294,7 +294,7 @@ class Collector:
             try:
                 data = json.loads(proc.stdout)
             except json.JSONDecodeError:
-                data = {} if sensitive else {"rawStdout": proc.stdout[:20000]}
+                data = {} if sensitive else {"rawStdout": self._scrub_secrets(proc.stdout[:20000])}
         # Never persist credential material (AssumeRole returns a temp secret/token).
         record["data"] = "<redacted: credential material>" if sensitive else data
 
@@ -304,6 +304,18 @@ class Collector:
             self.errors.append({k: record[k] for k in ("label", "product", "action", "region", "stderr")})
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
         return data
+
+    def _scrub_secrets(self, text: str) -> str:
+        """Defense-in-depth: redact the EXACT active assumed-session secret/token
+        from any text before it is persisted. Exact-match only, so legitimate
+        evidence (e.g. an LTAI AccessKey *ID* we are assessing) is never touched.
+        Long-term AccessKey *secrets* never reach this collector at all."""
+        if not text or not self._cred_env:
+            return text
+        for value in self._cred_env.values():
+            if value and len(value) >= 8:
+                text = text.replace(value, "<redacted-credential>")
+        return text
 
     def _record_error(self, label: str, record: dict[str, Any]) -> None:
         self.commands.append({"label": label, "cmd": record["cmd"], "region": record.get("region"),
@@ -456,7 +468,10 @@ class Collector:
             return
 
         rd = self._load_raw("resourcedirectory/get")
-        master = str(rd.get("MasterAccountId")) if isinstance(rd, dict) else None
+        master = None
+        if isinstance(rd, dict):
+            master = rd.get("MasterAccountId") or _dig(rd, "ResourceDirectory", "MasterAccountId")
+        master = str(master) if master else None
         ident = self._load_raw("identity/caller-identity")
         current = str(ident.get("AccountId")) if isinstance(ident, dict) else None
         accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []

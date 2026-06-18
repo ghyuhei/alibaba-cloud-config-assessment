@@ -104,11 +104,33 @@ python3 "$SKILL/scripts/render_report.py" "$SKILL/examples/findings.example.json
 Resource Directoryが有効な環境では、Claudeは次を区別して評価する。
 
 - **管理アカウント vs メンバーアカウント**の視点。管理アカウントの常用は避けるべき。
-- **Control Policy(访问控制策略)**: 権限の上限(境界)。folderに付けると配下に継承。権限付与ではない。
-- **委任管理(delegated admin)**: ActionTrail / Cloud Config / Security Center をセキュリティ/監査アカウントへ委任しているか。
+- **Control Policy(访问控制策略)**: 権限の上限(境界)。folderに付けると配下に継承。権限付与ではない。**機能が有効か**(`GetControlPolicyEnablementStatus`)と**どこに付いているか**(`ListControlPolicyAttachmentsForTarget`)まで見る。
+- **委任管理(delegated admin)**: ActionTrail / Cloud Config / Security Center をセキュリティ/監査アカウントへ委任しているか(`ListDelegatedAdministrators`)。
 - **集約**: ActionTrailのマルチアカウントtrail、Cloud Configのアカウントグループ(account group)による集約コンプライアンス。
 
-`collect_evidence.py --include-rd-members` でメンバー一覧・Configアカウントグループも収集する(管理/委任アカウントの権限が必要)。
+### 全アカウントの実設定を評価する（`--rd-assess-members`）
+
+`--include-rd-members` は**RDの構造**(メンバー一覧・folder・Control Policy・委任・集約)を収集する。
+**各メンバーの実際のセキュリティ設定**(外部公開・RAM・暗号化など)まで評価するには `--rd-assess-members` を使う。
+
+```bash
+# 管理/委任アカウントの読み取り認証で、全メンバーをAssumeRoleして横断収集
+python3 "$SKILL/scripts/collect_evidence.py" \
+  --profile mgmt-ro --partition international --all-regions \
+  --rd-assess-members --assume-role-name ReadOnlyAuditRole \
+  --include-oss --out ./alicloud-evidence
+```
+
+- 各メンバーに `sts AssumeRole` し、`raw/accounts/<uid>/` 配下に読み取り専用で収集する。**AssumeRoleは認証であり、収集する各APIは引き続き読み取り専用に限定**される。
+- 一時認証情報は**環境変数経由**で渡し、コマンドラインにもディスクにも残さない(AssumeRole応答は保存時にマスク)。
+- AssumeRole先の identity を**毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化する。
+- 評価できなかったメンバー(AssumeRole失敗・権限不足)は `coverageGaps` に記録され、**「問題なし」とは扱わない**。`manifest.json` の `memberAccounts[]` に各アカウントの結果が出る。
+
+**必要なRBAC**: 管理アカウントまたは委任管理アカウントの**読み取り権限** + 各メンバーに assume できる**読み取り専用ロール**。RD内で**作成**したアカウントには既定で `ResourceDirectoryAccountAccessRole`(管理アカウントから assume 可、ただしAdministratorAccess)が存在するが、**評価には最小権限の読み取り専用ロールを各アカウントへ展開し `--assume-role-name` で指定することを推奨**する。**招待**で参加したアカウントには既定ロールが無いため、読み取りロールの用意が必要。
+
+その読み取りロールは [`deploy/`](deploy/) に用意してある(Terraform / 信頼ポリシーJSON + 展開手順)。各メンバーに適用すれば、評価専用の最小権限ロールがワンステップで整う。
+
+レポート側では各findingに `account` を付ければ、アカウントのタグ・絞り込み・件数集計ができる(「HTMLレポートの使い方」参照)。
 
 ---
 
@@ -116,7 +138,7 @@ Resource Directoryが有効な環境では、Claudeは次を区別して評価�
 
 `render_report.py` が生成するHTMLは**単一ファイル・完全オフライン**(外部CDN/フォント/解析/ネットワークを一切呼ばない)。ブラウザで開くだけ。
 
-- **ダッシュボード**: severity別・ステータス別の件数、**外部公開バナー**(最優先)、対応進捗。
+- **ダッシュボード**: severity別・ステータス別の件数、**カバレッジバナー**(マルチアカウントで未評価があると先頭に警告)、**外部公開バナー**(最優先)、対応進捗。
 - **finding単位の入力**:
   - **ステータス**: 未対応 / トリアージ中 / 対応中 / リスク受容 / 対応済み / 対象外。
   - **コメント / 対応メモ**、**Owner上書き**。
@@ -125,8 +147,14 @@ Resource Directoryが有効な環境では、Claudeは次を区別して評価�
   - **「レビュー状態を保存 (JSON)」**: ステータス・コメントをJSONで書き出し(チーム共有・Git管理・再取り込み用)。
   - **「レビュー状態を読込 (JSON)」**: 保存したJSONを取り込み。
   - **「注釈付きHTMLを保存」**: 現在の入力を埋め込んだ共有用HTMLを書き出し(メール添付等。受け取った人も編集可)。
-- **フィルタ/並び替え**: severity、pillar、ステータス、外部公開のみ、検索、並び替え(severity/ステータス/ID)。
-- **公開用マスク**: アカウントUID/AccessKey/IP/メールを表示上マスク。
+  - **「CSVエクスポート」**: 全findingをCSVで書き出し(Excel/チケット連携)。**数式インジェクション対策済み**(`=`/`+`/`-`/`@` 始まりのセルを無害化)。マスクON時はマスク済みで出力。
+- **finding単位のアクション**: **Markdownコピー**(チケット/Slack貼り付け用)、**リンクをコピー**(`#f-<id>` 直リンク。URLを開くと該当findingへスクロール)。
+- **複合リスク / attack path**: `relatedTo` を持つfindingは関連findingへの相互リンクを表示(外部公開×過剰権限などの組み合わせを追跡)。
+- **フィルタ/並び替え**: severity、pillar、**アカウント**(マルチアカウント時のみ表示)、ステータス、外部公開のみ、**「要対応のみ」(Critical/High×未着手)**、**条件クリア**、検索、並び替え(severity/ステータス/ID)。
+- **マルチアカウント(Resource Directory)**: findingに `account` を付けると、アカウントのタグ表示・アカウント絞り込み・対象アカウント数の集計ができる(Wiz風のアカウント横断ビュー)。アカウントUIDはマスク対象。
+- **横断サマリ(影響アカウント数)**: findingに `findingType`(安定slug)を付けると、同一設定不備を複数アカウントでまとめ「この設定はNアカウントに影響」をダッシュボードに表示。クリックで該当findingを絞り込み(広く効く是正を優先するため)。
+- **Pillar内訳**: セキュリティ/コスト/ベストプラクティスの件数をダッシュボードに表示。
+- **公開用マスク**: 公網IP/AccessKey/UID/メールを表示上マスク(真の秘匿は `--mask`)。
 - **印刷 / PDF**: 印刷用CSSで操作UIを隠し、全findingを展開。
 
 ### 機微情報の扱い（重要）
@@ -135,6 +163,21 @@ Resource Directoryが有効な環境では、Claudeは次を区別して評価�
 - **真に秘匿して外部提出する場合は、`render_report.py --mask` で生成**する(埋め込み前にデータを実際に伏字化する)。
 - 証跡(`raw/`)・`findings.json` にはアカウントUID・AccessKey・IP・リソースID等が含まれ得る。保管・共有時に注意。
 - `raw/` 証跡・`findings.json`・未マスクHTMLは**バージョン管理(git)にコミットしない**。`.gitignore` で除外し、保管場所のアクセスを制限する。
+
+#### マスクの対象と非対象（正確な契約）
+
+外部提出時の意図に沿うよう、**外部に紐づく識別子だけ**を伏字化し、**所見そのもの**は残す。表示トグルと `--mask` は同一ロジック（selftestでparity検証済み）。
+
+| 区分 | 対象 | 例 |
+| --- | --- | --- |
+| **マスクする** | 長期AccessKey ID / STS一時キーID | `LTAI…`→`LTAI****`, `STS.…`→`STS.****` |
+| | アカウントUID (16–20桁) | `1234****3456` |
+| | **公網(グローバル到達)IPv4/IPv6** = EIP/公網IP | `47.88.1.1`→`x.x.x.x`, `2400:…`→`xx:xx::xx` |
+| | メールアドレス | `****@****` |
+| **あえて残す** | `0.0.0.0/0` / `::/0`（**外部公開の所見そのもの**） | 伏字化すると最重要シグナルが消えるため |
+| | 非到達アドレス: private(10/172.16/192.168), loopback, link-local, CGNAT, 文書用レンジ | 外部に紐づかず、内部topologyは所見の文脈 |
+
+> 注: AccessKey **Secret** は固定prefixがなく正規表現で狙えない。読み取り専用の証跡には本来含まれない（`ListAccessKeys` はSecretを返さない）が、貼り付け等で混入させないこと。内部IP/ホスト名まで秘匿する社内規程がある場合は、提出前に別途確認すること。
 
 ---
 
@@ -147,6 +190,7 @@ alibaba-cloud-config-assessment/
 ├── references/
 │   ├── assessment-model.md      # 3観点×ドメインの評価軸(RAM/RD/監査/CSPM/KMS/ネットワーク)
 │   ├── external-exposure.md     # 外部公開ベクタ総点検(最優先)
+│   ├── attack-paths.md          # 複合リスク(toxic combination)/attack pathとseverityエスカレーション
 │   ├── cost-optimization.md     # コスト最適化の検出・影響・検証
 │   ├── evidence-commands.md     # 読み取り専用 aliyun/ossutil コマンド
 │   ├── finding-taxonomy.md      # finding ID/severity/confidence/アンチパターン
@@ -154,9 +198,13 @@ alibaba-cloud-config-assessment/
 │   ├── report-template.md       # 日本語ナラティブ・テンプレートとマスキング規則
 │   └── source-map.md            # 公式ドキュメントのアンカー
 ├── scripts/
-│   ├── collect_evidence.py      # 読み取り専用証跡コレクタ(--dry-run対応)
+│   ├── collect_evidence.py      # 読み取り専用証跡コレクタ(--dry-run/マルチアカウント対応)
 │   ├── render_report.py         # findings.json → 対話型HTML(標準ライブラリのみ)
 │   └── selftest.py              # オフライン自己テスト
+├── deploy/                      # クロスアカウント読み取りロール(Terraform/JSON + 手順)
+│   ├── assessment-role.tf
+│   ├── trust-policy.json
+│   └── README.md
 └── examples/
     └── findings.example.json    # サンプル(レンダラの動作確認用)
 ```
@@ -196,3 +244,13 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 - 一部のAPI Action名は時期・partitionで差があるため、`references/evidence-commands.md` では未確認のものを `要API Explorer確認` と明記している。Claudeは確認できない事項を事実として断定しない。
 - 準拠フレーム(等保2.0/MLPS、CIS、PCI、ISO等)は対象組織の版・適用範囲に合わせて確認すること。
 - 公式ドキュメントのアンカーは `references/source-map.md`(Last reviewed 記載)。
+
+---
+
+## プロジェクト情報
+
+- **バージョン**: 1.2.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **ライセンス**: MIT([`LICENSE`](LICENSE))。
+- **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
+- **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。
+- **品質ゲート**: `python3 scripts/selftest.py`(オフライン回帰テスト一式)、`render_report.py --strict`、CI(ruff/bandit/py3.9–3.12/node)。

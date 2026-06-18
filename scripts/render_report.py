@@ -33,21 +33,107 @@ import re
 import sys
 from typing import Any
 
+__version__ = "1.2.0"
 SCHEMA_VERSION = "1.0"
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
 _SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}
+PILLARS = {"security", "cost", "best-practice"}
+CONFIDENCES = ["High", "Medium", "Low"]
+_CONF_LOOKUP = {c.lower(): c for c in CONFIDENCES}
+# id is interpolated into a DOM id, a URL hash (#f-<id>) and a localStorage key,
+# so restrict it to characters that are safe in all three.
+_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
-_AK_RE = re.compile(r"LTAI[0-9A-Za-z]{6,}")
+# Redaction targets (see README "機微情報の扱い"). We redact values that are
+# externally attributable to the assessed account:
+#   * Credential identifiers: long-term AccessKey IDs (LTAI…) and STS temporary
+#     access-key IDs (STS.…). AccessKey *secrets* have no stable prefix and must
+#     never appear in read-only evidence, so they are not regex-targetable here.
+#   * Account UIDs (16–20 digit run).
+#   * Public (globally-routable) IPv4/IPv6 addresses — i.e. EIP / 公網IP.
+#   * Email addresses.
+# We deliberately do NOT touch sentinels and non-routable addresses such as
+# ``0.0.0.0/0`` (the exposure finding itself), broadcast, loopback, link-local,
+# or RFC1918/ULA private ranges: they are not externally attributable and are
+# frequently the substance of the finding. This mirrors the SKILL threat model
+# ("公網IP/EIP" = *public*). The Python ``--mask`` path is authoritative; the
+# in-browser toggle replicates this logic best-effort (documented as 表示上).
+_AK_RE = re.compile(r"\b(?:LTAI|STS\.)[0-9A-Za-z]{6,}")
 _UID_RE = re.compile(r"\b\d{16,20}\b")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# Permissive IPv6 candidate matcher; each hit is validated with ipaddress before
+# masking, so non-addresses (MACs, "12:34:56") and sentinels (::, ::1) pass through.
+_IPV6_RE = re.compile(r"\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}\b")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
+# IPv4/IPv6 "is this a public, externally-attributable address?" predicates.
+# Implemented with plain arithmetic so they are byte-for-byte equivalent to the
+# in-browser ipv4IsGlobal/ipv6IsGlobal mirror (verified by selftest parity).
+def _ipv4_is_global(octets: tuple[int, int, int, int]) -> bool:
+    a, b = octets[0], octets[1]
+    if a in (0, 10, 127) or a >= 224:
+        return False  # unspecified / private-A / loopback / multicast+reserved
+    if a == 255 and b == 255:
+        return False  # broadcast 255.255/16
+    if a == 172 and 16 <= b <= 31:
+        return False  # 172.16/12 private
+    if a == 192 and b == 168:
+        return False  # 192.168/16 private
+    if a == 192 and b == 0:
+        return False  # 192.0.0/24, 192.0.2/24 (IETF protocol / documentation)
+    if a == 169 and b == 254:
+        return False  # link-local
+    if a == 100 and 64 <= b <= 127:
+        return False  # CGNAT 100.64/10
+    if a == 198 and b in (18, 19):
+        return False  # benchmarking 198.18/15
+    if a == 198 and b == 51:
+        return False  # 198.51.100/24 documentation
+    if a == 203 and b == 0:
+        return False  # 203.0.113/24 documentation
+    return True
+
+
+def _ipv6_is_global(raw: str) -> bool:
+    s = raw.lower()
+    first = s.split(":")[0]
+    if not re.fullmatch(r"[0-9a-f]{1,4}", first):
+        return False  # leading "::" (::, ::1, ::/0 …) → not global
+    value = int(first, 16)
+    if value < 0x2000 or value > 0x3fff:
+        return False  # only 2000::/3 is IANA global-unicast (real public IPv6)
+    if s.startswith("2001:db8"):
+        return False  # documentation 2001:db8::/32
+    return True
+
+
+def _mask_ipv4(match: re.Match) -> str:
+    raw = match.group(0)
+    parts = raw.split(".")
+    if len(parts) != 4:
+        return raw
+    try:
+        octets = tuple(int(p) for p in parts)
+    except ValueError:  # pragma: no cover - regex guarantees digits
+        return raw
+    if any(n < 0 or n > 255 for n in octets):
+        return raw  # octet > 255 → not an IP (e.g. a version string); leave as-is
+    return "x.x.x.x" if _ipv4_is_global(octets) else raw  # preserve 0.0.0.0, private, loopback…
+
+
+def _mask_ipv6(match: re.Match) -> str:
+    raw = match.group(0)
+    return "xx:xx::xx" if _ipv6_is_global(raw) else raw  # preserve ::, ::1, fe80::, fc00::…
+
+
 def mask_value(text: str) -> str:
-    text = _AK_RE.sub(lambda m: m.group(0)[:4] + "****", text)
-    text = _UID_RE.sub(lambda m: m.group(0)[:4] + "****" + m.group(0)[-4:], text)
-    text = _IPV4_RE.sub("x.x.x.x", text)
+    # Email first so AK/UID/IP passes cannot chew up address-shaped local parts.
     text = _EMAIL_RE.sub("****@****", text)
+    text = _AK_RE.sub(lambda m: m.group(0)[:4] + "****", text)
+    text = _IPV6_RE.sub(_mask_ipv6, text)
+    text = _IPV4_RE.sub(_mask_ipv4, text)
+    text = _UID_RE.sub(lambda m: m.group(0)[:4] + "****" + m.group(0)[-4:], text)
     return text
 
 
@@ -94,6 +180,13 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(summary, dict):
         summary = {}
 
+    coverage = data.get("coverage")
+    if coverage is not None and not isinstance(coverage, dict):
+        warnings.append("'coverage' はオブジェクトである必要があります。無視します。")
+        coverage = None
+    if not isinstance(coverage, dict):
+        coverage = {}
+
     seen_ids: set[str] = set()
     norm_findings: list[dict[str, Any]] = []
     for idx, finding in enumerate(findings):
@@ -106,6 +199,9 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         seen_ids.add(fid)
         finding["id"] = fid
 
+        if not _ID_RE.match(fid):
+            warnings.append(f"{fid}: id に推奨外の文字。アンカー/ディープリンクが壊れる可能性（[A-Za-z0-9._:-] を推奨）。")
+
         sev_raw = str(finding.get("severity") or "Info")
         sev = _SEV_LOOKUP.get(sev_raw.lower())
         if sev is None:
@@ -114,23 +210,80 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         finding["severity"] = sev
 
         finding["title"] = str(finding.get("title") or "(untitled)")
-        if isinstance(finding.get("pillar"), str):
-            finding["pillar"] = finding["pillar"].strip().lower()
+
+        pillar = finding.get("pillar")
+        if isinstance(pillar, str):
+            finding["pillar"] = pillar.strip().lower()
+            if finding["pillar"] not in PILLARS:
+                warnings.append(f"{fid}: 未知の pillar '{finding['pillar']}'（security|cost|best-practice を推奨）。")
+        elif pillar is not None:
+            warnings.append(f"{fid}: pillar は文字列で指定してください。")
+
+        conf = finding.get("confidence")
+        if isinstance(conf, str):
+            canon = _CONF_LOOKUP.get(conf.strip().lower())
+            if canon:
+                finding["confidence"] = canon
+            else:
+                warnings.append(f"{fid}: 未知の confidence '{conf}'（High|Medium|Low）。")
+        elif conf is not None:
+            warnings.append(f"{fid}: confidence は文字列で指定してください。")
+
+        if "externalExposure" in finding and not isinstance(finding["externalExposure"], bool):
+            warnings.append(f"{fid}: externalExposure は true/false で指定してください。")
+
+        refs = finding.get("references")
+        if refs is not None and (not isinstance(refs, list)
+                                 or any(not isinstance(r, dict) or not isinstance(r.get("url"), str)
+                                        or not r.get("url") for r in refs)):
+            warnings.append(f"{fid}: references は [{{url, label?}}] の配列で、各要素に url(文字列) が必要です。")
+
+        rel = finding.get("relatedTo")
+        if rel is not None and (not isinstance(rel, list) or any(not isinstance(x, str) for x in rel)):
+            warnings.append(f"{fid}: relatedTo は文字列IDの配列で指定してください。")
+
+        tags = finding.get("tags")
+        if tags is not None and (not isinstance(tags, list) or any(not isinstance(x, str) for x in tags)):
+            warnings.append(f"{fid}: tags は文字列配列で指定してください。")
+
+        acct = finding.get("account")
+        if acct is not None and not isinstance(acct, str):
+            warnings.append(f"{fid}: account は文字列(アカウントUID/表示名)で指定してください。")
+
+        ftype = finding.get("findingType")
+        if ftype is not None and not isinstance(ftype, str):
+            warnings.append(f"{fid}: findingType は文字列(横断集約用のslug)で指定してください。")
+
         norm_findings.append(finding)
+
+    # Dangling relatedTo (a cross-link to a finding that does not exist).
+    for finding in norm_findings:
+        rel = finding.get("relatedTo")
+        if isinstance(rel, list):
+            for rid in rel:
+                if isinstance(rid, str) and rid not in seen_ids:
+                    warnings.append(f"{finding['id']}: relatedTo の '{rid}' に対応する finding がありません（リンク切れ）。")
 
     out = {
         "schemaVersion": data.get("schemaVersion", SCHEMA_VERSION),
         "report": report,
         "summary": summary,
+        "coverage": coverage,
         "findings": norm_findings,
     }
     return out, warnings
 
 
 def compute_report_id(data: dict[str, Any]) -> str:
+    """Stable id keyed to the *assessment*, not its finding count, so review
+    annotations in localStorage survive re-rendering after findings are added or
+    removed. An explicit report.reportId pins it across title/date changes."""
     report = data["report"]
-    seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target','')}|{len(data['findings'])}"
-    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+    if report.get("reportId"):
+        return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(report["reportId"]))[:64]
+    seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target', '')}"
+    # Non-security: a short, stable localStorage key, not an integrity/auth digest.
+    return hashlib.sha1(seed.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def build_html(data: dict[str, Any], mask_default: bool) -> str:
@@ -146,11 +299,14 @@ def build_html(data: dict[str, Any], mask_default: bool) -> str:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Render findings.json into an interactive HTML report.")
+    p.add_argument("--version", action="version", version=f"render_report.py {__version__}")
     p.add_argument("findings", help="Path to findings.json")
     p.add_argument("-o", "--output", help="Output HTML path (default: alongside input).")
     p.add_argument("--mask", action="store_true",
                    help="Redact sensitive values (UID/AccessKey/IP/email) before embedding.")
     p.add_argument("--title", help="Override the report title.")
+    p.add_argument("--strict", action="store_true",
+                   help="Treat schema warnings as errors: do not write output, exit non-zero.")
     return p.parse_args(argv)
 
 
@@ -162,16 +318,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw = json.loads(src.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise SystemExit(f"JSON解析に失敗しました: {exc}")
+        raise SystemExit(f"JSON解析に失敗しました: {exc}") from exc
 
     data, warnings = normalize(raw)
+    if args.strict and warnings:
+        for w in warnings:
+            print(f"[error] {w}", file=sys.stderr)
+        raise SystemExit(f"--strict: {len(warnings)} 件の検証警告のため中止しました（出力なし）。")
     if args.title:
         data["report"]["title"] = args.title
     if args.mask:
-        masked_report = mask_data(data["report"])
-        masked_summary = mask_data(data["summary"])
-        masked_findings = mask_data(data["findings"])
-        data = {**data, "report": masked_report, "summary": masked_summary, "findings": masked_findings}
+        data = {**data,
+                "report": mask_data(data["report"]),
+                "summary": mask_data(data["summary"]),
+                "coverage": mask_data(data.get("coverage", {})),
+                "findings": mask_data(data["findings"])}
 
     out_path = pathlib.Path(args.output).expanduser() if args.output else src.with_suffix(".html")
     out_path.write_text(build_html(data, mask_default=args.mask), encoding="utf-8")
@@ -231,6 +392,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .banner{background:var(--exposure-bg);border:1px solid #efc8e6;border-left:5px solid var(--exposure);
     border-radius:10px;padding:12px 14px;margin:10px 0}
   .banner b{color:var(--exposure)}
+  .banner.cov{background:var(--med-bg);border-color:#f0d28a;border-left-color:var(--med)}
+  .banner.cov b{color:var(--med)}
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0}
   .panel h2{font-size:14px;margin:0 0 8px}
   .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -257,6 +420,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
   .tag{font-size:11px;color:var(--muted);background:#f0f2f5;border-radius:6px;padding:1px 7px}
   .tag.exposure{background:var(--exposure-bg);color:var(--exposure);font-weight:700}
+  .tag.account{background:#eaf2ff;color:#0b5f99;font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .fbody{padding:0 14px 12px 19px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px 18px}
   .kv{padding:6px 0;border-top:1px dashed var(--line)}
@@ -271,6 +435,18 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .st-open{background:var(--crit-bg);color:var(--crit)} .st-triage{background:var(--med-bg);color:var(--med)}
   .st-prog{background:var(--low-bg);color:var(--low)} .st-accept{background:#f3e8ff;color:#6b21a8}
   .st-done{background:var(--ok-bg);color:var(--ok)} .st-na{background:#eceff3;color:var(--muted)}
+  .relchip{display:inline-block;margin:0 4px 2px 0;padding:1px 8px;border:1px solid var(--line);border-radius:999px;
+    font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-decoration:none;background:#fff}
+  .relchip:hover{border-color:var(--accent)}
+  .factions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+  .mini{font-size:11px;padding:3px 8px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer}
+  .mini:hover{border-color:var(--accent)}
+  #pillarBar{padding:0 0 6px}
+  #pillarBar b{color:var(--ink)}
+  .rollrow{display:flex;gap:10px;align-items:center;padding:6px 4px;border-top:1px dashed var(--line);cursor:pointer}
+  .rollrow:hover{background:#f7f9fc}
+  .rolltype{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+  .rollcount{margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap}
   .empty{color:var(--muted);text-align:center;padding:30px}
   footer{color:var(--muted);font-size:11px;padding:18px 20px;max-width:1100px;margin:0 auto}
   .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;
@@ -279,7 +455,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .maskon header,.maskon .finding{outline:0}
   .maskon #maskBtn{background:var(--exposure);color:#fff;border-color:var(--exposure)}
   @media print{
-    header{position:static} .toolbar,.filters,#filterPanel,.review select,.review input,#maskBtn{display:none!important}
+    header{position:static} .toolbar,.filters,#filterPanel,.review select,.review input,#maskBtn,.factions{display:none!important}
     .fbody,.review{display:block!important}
     .finding{break-inside:avoid;border-color:#bbb} body{background:#fff}
     .review textarea{border:none;min-height:0}
@@ -296,23 +472,30 @@ _TEMPLATE = r"""<!DOCTYPE html>
     <button id="exportJson" class="primary">レビュー状態を保存 (JSON)</button>
     <button id="importBtn">レビュー状態を読込 (JSON)</button>
     <button id="exportHtml">注釈付きHTMLを保存</button>
+    <button id="exportCsv" title="findingをCSVで書き出し（Excel/チケット用、数式インジェクション対策済み）">CSVエクスポート</button>
     <button id="printBtn">印刷 / PDF</button>
     <input type="file" id="importFile" accept="application/json,.json" hidden>
   </div>
 </header>
 
 <div class="wrap">
+  <div id="coverageBanner"></div>
   <div id="exposureBanner"></div>
   <div class="tiles" id="tiles"></div>
+  <div class="meta" id="pillarBar"></div>
   <div class="panel" id="progressPanel" hidden></div>
   <div class="panel" id="summaryPanel" hidden><h2>エグゼクティブサマリ</h2><div id="summaryBody"></div></div>
+  <div class="panel" id="rollupPanel" hidden></div>
 
   <div class="panel" id="filterPanel">
     <div class="filters">
       <div class="chips" id="sevChips"></div>
       <select id="pillarSel"><option value="">全Pillar</option></select>
+      <select id="accountSel" hidden><option value="">全アカウント</option></select>
       <select id="statusSel"><option value="">全ステータス</option></select>
       <label class="chip"><input type="checkbox" id="expoOnly"> 外部公開のみ</label>
+      <button id="quickAction" class="chip" title="Critical/High かつ 未対応/トリアージ中だけを表示">要対応のみ</button>
+      <button id="resetFilter" class="chip" title="絞り込み条件をすべて解除">条件クリア</button>
       <select id="sortSel">
         <option value="sev">並び: Severity</option>
         <option value="status">並び: ステータス(未対応優先)</option>
@@ -347,6 +530,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   var SEV = ["Critical","High","Medium","Low","Info"];
   var SEV_RANK = {Critical:0,High:1,Medium:2,Low:3,Info:4};
   var STATUSES = ["未対応","トリアージ中","対応中","リスク受容","対応済み","対象外"];
+  var STATUS_SET = {"未対応":1,"トリアージ中":1,"対応中":1,"リスク受容":1,"対応済み":1,"対象外":1};
   var STATUS_CLASS = {"未対応":"st-open","トリアージ中":"st-triage","対応中":"st-prog","リスク受容":"st-accept","対応済み":"st-done","対象外":"st-na"};
   var STATUS_RANK = {"未対応":0,"トリアージ中":1,"対応中":2,"リスク受容":3,"対象外":4,"対応済み":5};
   var findings = Array.isArray(DATA.findings) ? DATA.findings : [];
@@ -355,13 +539,43 @@ _TEMPLATE = r"""<!DOCTYPE html>
 
   function $(id){ return document.getElementById(id); }
   function ce(tag,cls){ var e=document.createElement(tag); if(cls)e.className=cls; return e; }
+  // Mirror of render_report.py masking. The Python --mask path is authoritative
+  // (uses ipaddress); this toggle is 表示上 (presentational) and matches it on the
+  // common cases: only globally-routable IPs are redacted; 0.0.0.0/private/loopback
+  // and the ::/sentinel forms are preserved.
+  function ipv4IsGlobal(s){
+    var p=s.split("."); if(p.length!==4) return false;
+    var o=[],i,n; for(i=0;i<4;i++){ n=parseInt(p[i],10); if(isNaN(n)||n<0||n>255||!/^\d{1,3}$/.test(p[i])) return false; o.push(n); }
+    var a=o[0],b=o[1];
+    if(a===0||a===10||a===127||a>=224) return false;            // unspecified/private-A/loopback/multicast+reserved
+    if(a===255&&b===255) return false;                          // broadcast-ish 255.255/16
+    if(a===172&&b>=16&&b<=31) return false;                     // 172.16/12
+    if(a===192&&b===168) return false;                          // 192.168/16
+    if(a===192&&b===0) return false;                            // 192.0.0/24, 192.0.2/24 (doc/reserved)
+    if(a===169&&b===254) return false;                          // link-local
+    if(a===100&&b>=64&&b<=127) return false;                    // CGNAT 100.64/10
+    if(a===198&&(b===18||b===19)) return false;                 // benchmark 198.18/15
+    if(a===198&&b===51) return false;                           // 198.51.100/24 (doc)
+    if(a===203&&b===0) return false;                            // 203.0.113/24 (doc)
+    return true;
+  }
+  function ipv6IsGlobal(s){
+    s=s.toLowerCase();
+    var first=s.split(":")[0];
+    if(!/^[0-9a-f]{1,4}$/.test(first)) return false;            // leading ':' (::, ::1 …) → not global
+    var v=parseInt(first,16);
+    if(isNaN(v)||v<0x2000||v>0x3fff) return false;              // only 2000::/3 global unicast
+    if(s.indexOf("2001:db8")===0) return false;                // documentation 2001:db8::/32
+    return true;
+  }
   function maskText(t){
     if(!masking || t==null) return t;
     return String(t)
-      .replace(/LTAI[0-9A-Za-z]{6,}/g,function(m){return m.slice(0,4)+"****";})
-      .replace(/\b\d{16,20}\b/g,function(m){return m.slice(0,4)+"****"+m.slice(-4);})
-      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,"x.x.x.x")
-      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"****@****");
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,"****@****")
+      .replace(/\b(?:LTAI|STS\.)[0-9A-Za-z]{6,}/g,function(m){return m.slice(0,4)+"****";})
+      .replace(/\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,}\b/g,function(m){return ipv6IsGlobal(m)?"xx:xx::xx":m;})
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,function(m){return ipv4IsGlobal(m)?"x.x.x.x":m;})
+      .replace(/\b\d{16,20}\b/g,function(m){return m.slice(0,4)+"****"+m.slice(-4);});
   }
   function setText(el,t){ el.textContent = maskText(t==null?"":String(t)); return el; }
 
@@ -372,16 +586,27 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(initEl){ try{ Object.assign(state, JSON.parse(initEl.textContent)||{}); }catch(e){} }
     try{ var ls=localStorage.getItem(STORAGE_KEY); if(ls) Object.assign(state, JSON.parse(ls)||{}); }catch(e){}
   })();
+  // Coerce any stored entry to a known-good shape: an unknown status (corrupt
+  // localStorage or a hand-edited import) must never break counts/sorting.
+  function sanitizeEntry(o){
+    o = (o && typeof o==="object") ? o : {};
+    return { status: STATUS_SET[o.status] ? o.status : "未対応",
+             comment: typeof o.comment==="string" ? o.comment.slice(0,50000) : "",
+             reviewOwner: typeof o.reviewOwner==="string" ? o.reviewOwner.slice(0,2000) : "" };
+  }
   function entry(id){
-    if(!state[id]) state[id] = {status:"未対応",comment:"",reviewOwner:""};
-    if(state[id].status==null) state[id].status="未対応";
+    if(!state[id] || !STATUS_SET[state[id].status]
+       || typeof state[id].comment!=="string" || typeof state[id].reviewOwner!=="string"){
+      state[id] = sanitizeEntry(state[id]);
+    }
     return state[id];
   }
   var storageWarned=false;
   function saveState(){ try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }catch(e){ if(!storageWarned){ storageWarned=true; toast("注意: ブラウザ保存に失敗しました(容量/権限)。JSON保存をご利用ください"); } } }
 
   // ---- filter state -------------------------------------------------------
-  var filter = {sev:new Set(SEV), pillar:"", status:"", expo:false, q:"", sort:"sev"};
+  var filter = {sev:new Set(SEV), pillar:"", account:"", status:"", expo:false, q:"", sort:"sev", quick:false};
+  var ACTION_STATUSES = {"未対応":1,"トリアージ中":1};  // "要対応のみ" preset
 
   // ---- dashboard ----------------------------------------------------------
   function sevCounts(){ var c={Critical:0,High:0,Medium:0,Low:0,Info:0}; findings.forEach(function(f){ c[f.severity]++; }); return c; }
@@ -406,6 +631,18 @@ _TEMPLATE = r"""<!DOCTYPE html>
     t.appendChild(tile(sc["未対応"]+sc["トリアージ中"]+sc["対応中"],"未完了(未対応/中)",""));
     t.appendChild(tile(sc["対応済み"],"対応済み",""));
   }
+  function renderPillarBar(){
+    var bar=$("pillarBar"); if(!bar) return; bar.textContent="";
+    var counts={}; findings.forEach(function(f){ var p=f.pillar||"(未分類)"; counts[p]=(counts[p]||0)+1; });
+    var labels={security:"セキュリティ",cost:"コスト","best-practice":"ベストプラクティス"};
+    Object.keys(counts).sort().forEach(function(k){ var s=ce("span"); var b=ce("b");
+      b.textContent=(labels[k]||k)+": "; s.appendChild(b); s.appendChild(document.createTextNode(counts[k]+"件")); bar.appendChild(s); });
+    var accts=new Set(); findings.forEach(function(f){ if(f.account) accts.add(f.account); });
+    if(accts.size>1){ var s=ce("span"); var b=ce("b"); b.textContent="対象アカウント: "; s.appendChild(b);
+      s.appendChild(document.createTextNode(accts.size+"")); bar.appendChild(s); }
+  }
+  function refreshSevChips(){ var cs=$("sevChips").children;
+    for(var i=0;i<cs.length;i++){ cs[i].setAttribute("aria-pressed", filter.sev.has(cs[i].textContent)?"true":"false"); } }
   function renderProgress(){
     var sc=statusCounts(), total=findings.length, p=$("progressPanel"); p.textContent="";
     if(!total){ p.hidden=true; return; } p.hidden=false;
@@ -424,6 +661,52 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(!el) return;
     if(el.scrollIntoView) el.scrollIntoView({behavior:"smooth",block:"start"});
     var head=el.children&&el.children[0]; if(head&&head.focus) head.focus();
+  }
+  function renderRollup(){
+    var panel=$("rollupPanel"); if(!panel) return;
+    var accts={}; findings.forEach(function(f){ if(f.account) accts[f.account]=1; });
+    var typed=findings.filter(function(f){ return f.findingType; });
+    if(Object.keys(accts).length<2 || !typed.length){ panel.hidden=true; return; }
+    panel.hidden=false; panel.textContent="";
+    var h=ce("h2"); h.textContent="横断サマリ: 影響の広い設定(アカウント横断)"; panel.appendChild(h);
+    var groups={};
+    typed.forEach(function(f){ var k=String(f.findingType);
+      if(!groups[k]) groups[k]={type:k,accts:{},count:0,sev:"Info"};
+      var g=groups[k]; if(f.account) g.accts[f.account]=1; g.count++;
+      if(SEV_RANK[f.severity]<SEV_RANK[g.sev]) g.sev=f.severity; });
+    var rows=Object.keys(groups).map(function(k){ var g=groups[k]; g.nAcct=Object.keys(g.accts).length; return g; });
+    rows.sort(function(a,b){ return (b.nAcct-a.nAcct)||(SEV_RANK[a.sev]-SEV_RANK[b.sev])||(b.count-a.count); });
+    rows.forEach(function(g){ var row=ce("div","rollrow");
+      var badge=ce("span","badge sev-"+g.sev); badge.textContent=g.sev; row.appendChild(badge);
+      var t=ce("span","rolltype"); setText(t,g.type); row.appendChild(t);
+      var c=ce("span","rollcount"); c.textContent=g.nAcct+" アカウント / "+g.count+"件"; row.appendChild(c);
+      row.setAttribute("role","button"); row.setAttribute("tabindex","0");
+      row.title="クリックでこの設定の finding を絞り込み";
+      function go(){ filter.q=g.type.toLowerCase(); $("search").value=g.type; renderFindings();
+        var host=$("findings"); if(host.scrollIntoView) host.scrollIntoView({block:"start"}); }
+      row.addEventListener("click",go);
+      row.addEventListener("keydown",function(e){ if(e.key==="Enter"||e.key===" "){ if(e.preventDefault)e.preventDefault(); go(); } });
+      panel.appendChild(row); });
+  }
+  function renderCoverage(){
+    var c=DATA.coverage||{}, host=$("coverageBanner"); host.textContent="";
+    var total=c.accountsTotal, assessed=c.accountsAssessed;
+    var unassessed=Array.isArray(c.unassessedAccounts)?c.unassessedAccounts:[];
+    var incomplete=(typeof total==="number"&&typeof assessed==="number"&&assessed<total)||unassessed.length>0||c.incomplete===true;
+    if(!incomplete && !c.notes) return;   // only show when there is something to caveat
+    var div=ce("div","banner cov");
+    var b=ce("b");
+    b.textContent=(typeof assessed==="number"&&typeof total==="number")
+      ? "評価カバレッジ: "+assessed+" / "+total+" アカウント" : "評価カバレッジに注意";
+    div.appendChild(b);
+    if(unassessed.length){ var s=ce("span");
+      var shown=unassessed.slice(0,12).map(function(x){return maskText(String(x));}).join(", ");
+      var extra=unassessed.length>12 ? (" …他"+(unassessed.length-12)+"件") : "";
+      setText(s," — 未評価 "+unassessed.length+"件: "+shown+extra); div.appendChild(s); }
+    if(c.notes){ var n=ce("div"); n.style.marginTop="6px"; setText(n,c.notes); div.appendChild(n); }
+    if(incomplete){ var w=ce("div"); w.style.marginTop="4px"; w.style.fontSize="12px";
+      w.textContent="未評価範囲は「問題なし」ではありません(EVIDENCE扱い)。"; div.appendChild(w); }
+    host.appendChild(div);
   }
   function renderExposure(){
     var ex=exposureList(), b=$("exposureBanner"); b.textContent="";
@@ -462,6 +745,12 @@ _TEMPLATE = r"""<!DOCTYPE html>
     });
     var pillars=Array.from(new Set(findings.map(function(f){return f.pillar;}).filter(Boolean))).sort();
     pillars.forEach(function(p){ var o=ce("option"); o.value=p; o.textContent=p; $("pillarSel").appendChild(o); });
+    var accounts=Array.from(new Set(findings.map(function(f){return f.account;}).filter(Boolean))).sort();
+    if(accounts.length>1){
+      var asel=$("accountSel"); asel.hidden=false;
+      accounts.forEach(function(a){ var o=ce("option"); o.value=a; o.textContent=maskText("acct "+a); asel.appendChild(o); });
+      asel.addEventListener("change",function(){ filter.account=this.value; renderFindings(); });
+    }
     STATUSES.forEach(function(s){ var o=ce("option"); o.value=s; o.textContent=s; $("statusSel").appendChild(o); });
     $("pillarSel").addEventListener("change",function(){ filter.pillar=this.value; renderFindings(); });
     $("statusSel").addEventListener("change",function(){ filter.status=this.value; renderFindings(); });
@@ -479,12 +768,15 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function matches(f){
     if(!filter.sev.has(f.severity)) return false;
     if(filter.pillar && f.pillar!==filter.pillar) return false;
+    if(filter.account && String(f.account||"")!==filter.account) return false;
     if(filter.status && entry(f.id).status!==filter.status) return false;
+    if(filter.quick && !ACTION_STATUSES[entry(f.id).status]) return false;
     if(filter.expo && f.externalExposure!==true) return false;
     if(filter.q){
       var e=entry(f.id);
-      var hay=[f.id,f.title,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
-        f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),e.comment,e.reviewOwner]
+      var hay=[f.id,f.title,f.account,f.findingType,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
+        f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),
+        (f.relatedTo||[]).join(" "),e.comment,e.reviewOwner]
         .filter(Boolean).join(" ").toLowerCase();
       if(hay.indexOf(filter.q)<0) return false;
     }
@@ -508,6 +800,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     tline.appendChild(ti); tline.appendChild(fid); mid.appendChild(tline);
     var tags=ce("div","tags");
     if(f.externalExposure===true){ var x=ce("span","tag exposure"); x.textContent="外部公開"; tags.appendChild(x); }
+    if(f.account){ var ac=ce("span","tag account"); setText(ac,"acct "+f.account); tags.appendChild(ac); }
     [f.pillar,f.domain].filter(Boolean).forEach(function(v){ var s=ce("span","tag"); s.textContent=v; tags.appendChild(s); });
     (Array.isArray(f.tags)?f.tags:[]).forEach(function(v){ var s=ce("span","tag"); setText(s,v); tags.appendChild(s); });
     var stb=ce("span","st "+(STATUS_CLASS[e.status]||"st-open")); stb.textContent=e.status; stb.id="stb-"+f.id; tags.appendChild(stb);
@@ -526,6 +819,18 @@ _TEMPLATE = r"""<!DOCTYPE html>
         rv.appendChild(document.createTextNode("  ")); });
       rk.appendChild(rv); body.appendChild(rk);
     }
+    if(Array.isArray(f.relatedTo)&&f.relatedTo.length){
+      var lk=ce("div","kv"); var lkk=ce("div","k"); lkk.textContent="関連 / 複合リスク (attack path)"; var lv=ce("div","v");
+      f.relatedTo.forEach(function(rid){ var id=String(rid); var a=ce("a","relchip"); a.href="#f-"+id; a.textContent=id;
+        a.addEventListener("click",function(ev){ if(ev.preventDefault) ev.preventDefault(); jumpTo(id); }); lv.appendChild(a); });
+      lk.appendChild(lkk); lk.appendChild(lv); body.appendChild(lk);
+    }
+    var actions=ce("div","factions");
+    var mdBtn=ce("button","mini"); mdBtn.type="button"; mdBtn.textContent="Markdownコピー";
+    mdBtn.addEventListener("click",function(){ copyText(findingMarkdown(f)); });
+    var lnBtn=ce("button","mini"); lnBtn.type="button"; lnBtn.textContent="リンクをコピー";
+    lnBtn.addEventListener("click",function(){ copyText(location.href.split("#")[0]+"#f-"+f.id); });
+    actions.appendChild(mdBtn); actions.appendChild(lnBtn); body.appendChild(actions);
     if(collapsed) body.hidden=true;
     head.style.cursor="pointer"; head.setAttribute("role","button"); head.setAttribute("tabindex","0");
     head.setAttribute("aria-expanded", collapsed?"false":"true");
@@ -577,20 +882,59 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function download(text,mime,name){ var blob=new Blob([text],{type:mime}); var url=URL.createObjectURL(blob);
     var a=ce("a"); a.href=url; a.download=name; document.body.appendChild(a); a.click();
     setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); },0); }
+  function fallbackCopy(text){ try{ var ta=ce("textarea"); ta.value=text; ta.setAttribute("readonly","");
+    ta.style.position="fixed"; ta.style.top="-1000px"; ta.style.opacity="0"; document.body.appendChild(ta);
+    ta.select(); var ok=document.execCommand&&document.execCommand("copy"); ta.remove(); return !!ok; }catch(e){ return false; } }
+  function copyText(text){ var done=function(){ toast("コピーしました"); };
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(done,function(){ if(fallbackCopy(text)) done(); else toast("コピーに失敗しました"); });
+    } else { if(fallbackCopy(text)) done(); else toast("コピーに失敗しました"); } }
+  // CSV cell: quote, double internal quotes, and neutralize spreadsheet formula
+  // injection (a leading =,+,-,@,TAB,CR is prefixed with ') — important because
+  // finding text is attacker-influenced (e.g. a resource name).
+  function csvCell(v){ var s=maskText(v==null?"":String(v)); if(/^[=+\-@\t\r]/.test(s)) s="'"+s;
+    return '"'+s.replace(/"/g,'""')+'"'; }
+  function exportCsv(){
+    var cols=[["id","ID"],["account","Account"],["findingType","FindingType"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
+      ["externalExposure","ExternalExposure"],["title","Title"],["scope","Scope"],["current","Current"],
+      ["expected","Expected"],["gap","Gap"],["risk","Risk"],["remediation","Remediation"],
+      ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],["estimatedSavings","EstimatedSavings"]];
+    var rows=[cols.map(function(c){return '"'+c[1]+'"';}).concat(['"Status"','"ReviewOwner"','"Comment"']).join(",")];
+    findings.forEach(function(f){ var e=entry(f.id);
+      var cells=cols.map(function(c){ return csvCell(f[c[0]]); });
+      cells.push(csvCell(e.status),csvCell(e.reviewOwner),csvCell(e.comment)); rows.push(cells.join(",")); });
+    download("﻿"+rows.join("\r\n"),"text/csv;charset=utf-8",fname("findings.csv"));
+    toast("CSVを書き出しました ("+findings.length+"件)"); }
+  function findingMarkdown(f){ var e=entry(f.id), md="### ["+f.severity+"] "+f.id+" "+maskText(f.title||"")+"\n\n";
+    if(f.externalExposure===true) md+="> ⚠ 外部公開\n\n";
+    [["account","Account"],["pillar","Pillar"],["domain","Domain"],["scope","Scope"],["current","Current"],["expected","Expected"],
+     ["gap","Gap"],["risk","Risk"],["remediation","Remediation"],["validation","Validation"],["owner","Owner"],
+     ["confidence","Confidence"],["estimatedSavings","削減見込み"],["source","Source"]].forEach(function(p){
+       var v=f[p[0]]; if(v!=null&&v!=="") md+="- **"+p[1]+"**: "+maskText(String(v))+"\n"; });
+    md+="- **Status**: "+e.status+"\n";
+    if(e.reviewOwner) md+="- **ReviewOwner**: "+maskText(e.reviewOwner)+"\n";
+    if(e.comment) md+="- **Comment**: "+maskText(e.comment)+"\n"; return md; }
 
   $("maskBtn").addEventListener("click",function(){ masking=!masking; this.textContent="公開用マスク: "+(masking?"ON":"OFF");
-    document.body.classList.toggle("maskon",masking); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
+    document.body.classList.toggle("maskon",masking); renderCoverage(); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
   $("expandBtn").addEventListener("click",function(){ collapsed=!collapsed; renderFindings(); });
   $("printBtn").addEventListener("click",function(){ window.print(); });
+  $("exportCsv").addEventListener("click",exportCsv);
+  $("quickAction").addEventListener("click",function(){ filter.sev=new Set(["Critical","High"]); filter.quick=true;
+    filter.status=""; $("statusSel").value=""; filter.expo=false; $("expoOnly").checked=false; refreshSevChips(); renderFindings();
+    toast("要対応(Critical/High × 未着手)のみ表示"); });
+  $("resetFilter").addEventListener("click",function(){ filter.sev=new Set(SEV); filter.quick=false; filter.pillar="";
+    filter.account=""; filter.status=""; filter.expo=false; filter.q=""; $("pillarSel").value=""; $("accountSel").value="";
+    $("statusSel").value=""; $("expoOnly").checked=false; $("search").value=""; refreshSevChips(); renderFindings(); });
   $("exportJson").addEventListener("click",function(){
     download(JSON.stringify({reportId:REPORT_ID,savedAt:new Date().toISOString(),state:state},null,2),
       "application/json", fname("review.json")); toast("レビュー状態を書き出しました"); });
   $("importBtn").addEventListener("click",function(){ $("importFile").click(); });
   $("importFile").addEventListener("change",function(){ var f=this.files&&this.files[0]; if(!f) return;
     var rd=new FileReader(); rd.onload=function(){ try{ var obj=JSON.parse(rd.result); var inc=(obj&&obj.state)?obj.state:obj;
-      if(!inc||typeof inc!=="object") throw new Error("形式が不正です");
-      Object.keys(inc).forEach(function(k){ state[k]=Object.assign(entry(k),inc[k]||{}); });
-      saveState(); renderTiles(); renderProgress(); renderFindings(); toast("レビュー状態を読み込みました"); }
+      if(!inc||typeof inc!=="object"||Array.isArray(inc)) throw new Error("形式が不正です");
+      var n=0; Object.keys(inc).forEach(function(k){ state[k]=sanitizeEntry(inc[k]); n++; });
+      saveState(); renderTiles(); renderProgress(); renderFindings(); toast("レビュー状態を読み込みました ("+n+"件)"); }
       catch(e){ alert("読み込み失敗: "+e); } }; rd.readAsText(f); this.value=""; });
   $("exportHtml").addEventListener("click",function(){
     if(masking && !confirm("「公開用マスク」は表示上のみです。元データを含むHTMLを書き出します。続行しますか？（真に秘匿するには render_report.py --mask で生成してください）")) return;
@@ -604,7 +948,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- init ---------------------------------------------------------------
   if(masking) document.body.classList.add("maskon");
   $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
-  renderMeta(); renderTiles(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
+  renderCoverage(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); renderRollup(); buildFilters(); renderFindings();
+  // Deep-link: open directly at a finding when the URL carries #f-<id>.
+  if(location.hash){ var hel=document.getElementById(location.hash.slice(1)); if(hel&&hel.scrollIntoView) hel.scrollIntoView({block:"start"}); }
 })();
 </script>
 </body>

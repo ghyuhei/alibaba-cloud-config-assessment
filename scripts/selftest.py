@@ -17,8 +17,11 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect_evidence as ce  # noqa: E402
@@ -59,13 +62,26 @@ def test_render() -> None:
     check("escape: no raw '&'", "&" not in esc)
     check("escape: produces \\u003c", "\\u003c" in esc)
 
-    masked = rr.mask_value("key LTAI5tABCDEFGH uid 1234567890123456 ip 10.20.30.40 mail a.b@c.com")
+    masked = rr.mask_value("key LTAI5tABCDEFGH uid 1234567890123456 pub 47.88.1.1 mail a.b@c.com")
     check("mask: AccessKey redacted", "LTAI5tABCDEFGH" not in masked and "LTAI****" in masked)
+    check("mask: STS temp key redacted", "STS.NUojABCDEFGH1234" not in rr.mask_value("p STS.NUojABCDEFGH1234"))
     check("mask: UID redacted", "1234567890123456" not in masked)
-    check("mask: IP redacted", "10.20.30.40" not in masked and "x.x.x.x" in masked)
+    check("mask: public IPv4 redacted", "47.88.1.1" not in masked and "x.x.x.x" in masked)
     check("mask: email redacted", "a.b@c.com" not in masked)
-    nested = rr.mask_data({"a": ["ip 10.0.0.1", {"b": "LTAI5tZZZZZZZZ"}]})
-    check("mask_data recurses", "10.0.0.1" not in json.dumps(nested) and "LTAI5tZZZZZZZZ" not in json.dumps(nested))
+    # Behavior contract: sentinels & non-routable addresses are PRESERVED (they are
+    # the finding itself / not externally attributable). Regressions here are severe.
+    check("mask: 0.0.0.0/0 preserved (exposure signal)", rr.mask_value("sg 0.0.0.0/0 :22") == "sg 0.0.0.0/0 :22")
+    check("mask: private IPv4 preserved", rr.mask_value("vm 10.20.30.40") == "vm 10.20.30.40")
+    check("mask: loopback/broadcast preserved",
+          rr.mask_value("127.0.0.1 255.255.255.255") == "127.0.0.1 255.255.255.255")
+    check("mask: invalid quad (octet>255) preserved", rr.mask_value("ver 999.1.2.3") == "ver 999.1.2.3")
+    check("mask: public IPv6 redacted", "2400:3200:baba::1" not in rr.mask_value("eip 2400:3200:baba::1"))
+    check("mask: IPv6 sentinels preserved",
+          rr.mask_value("lb ::/0 host ::1") == "lb ::/0 host ::1")
+    check("mask: MAC address preserved (not IPv6)", rr.mask_value("mac 00:1a:2b:3c:4d:5e") == "mac 00:1a:2b:3c:4d:5e")
+    nested = rr.mask_data({"a": ["pub 47.88.1.1", {"b": "LTAI5tZZZZZZZZ"}], "keep": "0.0.0.0/0"})
+    check("mask_data recurses (redacts public)", "47.88.1.1" not in json.dumps(nested) and "LTAI5tZZZZZZZZ" not in json.dumps(nested))
+    check("mask_data preserves 0.0.0.0/0", "0.0.0.0/0" in json.dumps(nested))
 
     check_raises("normalize: non-dict top -> SystemExit", SystemExit, lambda: rr.normalize([1, 2]))
     check_raises("normalize: findings not list -> SystemExit", SystemExit, lambda: rr.normalize({"findings": "x"}))
@@ -109,6 +125,136 @@ def test_render() -> None:
     html_m = rr.build_html(rr.mask_data(data2), mask_default=True)
     check("html(masked): UID redacted in output", "1234567890123456" not in html_m)
 
+    # Round 4 UX: CSV export must neutralize spreadsheet formula injection, and
+    # the report must keep the new controls while staying fully offline.
+    tmpl = rr._TEMPLATE
+    check("ux: CSV export present", "function exportCsv" in tmpl and 'id="exportCsv"' in tmpl)
+    check("ux: CSV formula-injection guard", "function csvCell" in tmpl and r"/^[=+\-@\t\r]/" in tmpl)
+    check("ux: clipboard copy + markdown", "function copyText" in tmpl and "function findingMarkdown" in tmpl)
+    check("ux: relatedTo cross-links", "f.relatedTo" in tmpl and "relchip" in tmpl)
+    check("ux: quick triage + reset presets", 'id="quickAction"' in tmpl and 'id="resetFilter"' in tmpl)
+    check("ux: deep-link handler", "location.hash" in tmpl)
+    data3, _ = rr.normalize({"findings": [
+        {"id": "A1", "severity": "Critical", "title": "x", "relatedTo": ["B2"]},
+        {"id": "B2", "severity": "High", "title": "y"}]})
+    html3 = rr.build_html(data3, mask_default=False)
+    check("ux: relatedTo embedded in payload", '\\"relatedTo\\"' in html3 or '"relatedTo"' in json.dumps(data3))
+    for pat in [r'<script[^>]+src\s*=', r'<link\b', r'@import', r'\bfetch\s*\(', r'XMLHttpRequest']:
+        check("ux: still no external loader " + pat, re.search(pat, html3, re.I) is None)
+
+    # Round 5 robustness: stable report id, hardened import, large reports.
+    a1, _ = rr.normalize({"report": {"title": "T", "generatedAt": "2026-01-01", "target": "acct X"},
+                          "findings": [{"id": "1", "title": "a", "severity": "Low"}]})
+    a2, _ = rr.normalize({"report": {"title": "T", "generatedAt": "2026-01-01", "target": "acct X"},
+                          "findings": [{"id": "1", "title": "a", "severity": "Low"},
+                                       {"id": "2", "title": "b", "severity": "Low"}]})
+    check("robust: report id stable across finding count", rr.compute_report_id(a1) == rr.compute_report_id(a2))
+    c1, _ = rr.normalize({"report": {"title": "T", "reportId": "my id/123"}, "findings": []})
+    check("robust: explicit reportId honored + sanitized", rr.compute_report_id(c1) == "my_id_123")
+    check("robust: sanitizeEntry + STATUS_SET present", "function sanitizeEntry" in tmpl and "STATUS_SET" in tmpl)
+    check("robust: import uses sanitizeEntry", "state[k]=sanitizeEntry(inc[k])" in tmpl)
+    check("robust: print hides per-finding actions", ".factions{display:none" in tmpl)
+    big, _ = rr.normalize({"report": {"title": "big"},
+                           "findings": [{"id": f"F{i}", "severity": "Low", "title": f"t{i}", "pillar": "security"}
+                                        for i in range(800)]})
+    big_html = rr.build_html(big, mask_default=False)
+    check("robust: 800-finding report renders one offline file",
+          "F799" in big_html and re.search(r'<script[^>]+src=', big_html, re.I) is None)
+
+    # Multi-account report dimension (account field threaded through UI).
+    check("account: filter + tag + CSV column present",
+          'id="accountSel"' in tmpl and "tag account" in tmpl and 'f.account' in tmpl and '["account","Account"]' in tmpl)
+    acc, w = rr.normalize({"findings": [{"id": "A", "severity": "High", "title": "t", "account": "1234567890123456"},
+                                        {"id": "B", "severity": "Low", "title": "t2", "account": "9988776655443322"}]})
+    check("account: valid accounts produce no warning", w == [])
+    _, wbad = rr.normalize({"findings": [{"id": "A", "severity": "High", "title": "t", "account": 12345}]})
+    check("account: non-string account warns", any("account" in x for x in wbad))
+    acc_html = rr.build_html(rr.mask_data(acc), mask_default=True)
+    check("account: UID masked in account-tagged report", "1234567890123456" not in acc_html and "9988776655443322" not in acc_html)
+
+    # Coverage banner: a partial multi-account scan must surface as a caveat.
+    check("coverage: renderer present", "function renderCoverage" in tmpl and 'id="coverageBanner"' in tmpl)
+    cov, wc = rr.normalize({"coverage": {"accountsAssessed": 2, "accountsTotal": 4,
+                                         "unassessedAccounts": ["1234567890123456"]},
+                            "findings": [{"id": "A", "severity": "High", "title": "t"}]})
+    check("coverage: passed through normalize", cov["coverage"]["accountsTotal"] == 4 and wc == [])
+    _, wcb = rr.normalize({"coverage": "oops", "findings": []})
+    check("coverage: non-object warns + ignored", any("coverage" in x for x in wcb))
+    cov_html = rr.build_html(rr.mask_data(cov), mask_default=True)
+    check("coverage: unassessed UID masked", "1234567890123456" not in cov_html)
+    check("coverage: rendered first (before exposure banner)",
+          cov_html.index('id="coverageBanner"') < cov_html.index('id="exposureBanner"'))
+
+
+# ---------------------------------------------------------------------------
+# mask parity: the in-browser maskText() must match Python mask_value() so the
+# 表示上 toggle and the authoritative --mask path never disagree. Skipped (not
+# failed) when Node.js is unavailable, keeping the suite dependency-free.
+# ---------------------------------------------------------------------------
+_PARITY_INPUTS = [
+    "安全组 0.0.0.0/0 SSH(22)", "SourceCidrIp=0.0.0.0/0", "Ipv6SourceCidrIp=::/0",
+    "EIP 2400:3200:baba::1", "240e:3b7:3251:1d00::100", "2603:1030::1", "2001:db8::1",
+    "47.88.1.1 10.20.30.40 192.168.1.1 172.16.5.4 172.32.0.1",
+    "127.0.0.1 255.255.255.255 169.254.1.1",
+    "100.64.0.1 203.0.113.5 198.51.100.9 192.0.2.1 198.18.0.1 192.88.99.1",
+    "999.1.2.3 256.1.1.1 1.2.3.4", "LTAI5tABCDEFGH STS.NUojABCDEFGH1234",
+    "1234567890123456 a.b@c.com", "00:1a:2b:3c:4d:5e 12:34:56",
+    "::1 :: dead:beef::cafe fe80::1 fc00::1234 ff02::1", "8.8.8.8 1.1.1.1 240.0.0.1",
+]
+
+
+def test_mask_parity() -> None:
+    node = shutil.which("node")
+    if not node:
+        print("SKIP: mask parity (node.js not found)")
+        return
+    src = rr._TEMPLATE
+    start = src.index("function ipv4IsGlobal")
+    end = src.index("function setText(el,t)")
+    js_funcs = src[start:end].rstrip().rstrip("\n")
+    harness = ("var masking=true;\n" + js_funcs + "\nvar inp=" + json.dumps(_PARITY_INPUTS)
+               + ";\nconsole.log(JSON.stringify(inp.map(function(x){return maskText(x);})));\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+        fh.write(harness)
+        harness_path = fh.name
+    try:
+        out = subprocess.check_output([node, harness_path], text=True, timeout=30)
+    finally:
+        os.unlink(harness_path)
+    js_out = json.loads(out)
+    py_out = [rr.mask_value(x) for x in _PARITY_INPUTS]
+    for i, (a, b) in enumerate(zip(js_out, py_out)):
+        check(f"mask parity[{i}]: {_PARITY_INPUTS[i][:28]!r}", a == b)
+
+    # Syntax-check the embedded report IIFE so a typo can't ship a broken report.
+    main = re.search(r"<script>\s*\n(\(function\(\).*?)</script>", rr._TEMPLATE, re.S)
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+        fh.write(main.group(1) if main else "syntax error")
+        js_path = fh.name
+    try:
+        rc = subprocess.run([node, "--check", js_path], capture_output=True, text=True)
+    finally:
+        os.unlink(js_path)
+    check("report JS: valid syntax (node --check)", rc.returncode == 0)
+
+    # Functionally execute csvCell against hostile inputs (formula injection).
+    def _slice(a, b):
+        return src[src.index(a):src.index(b)]
+
+    harness2 = ("var masking=false;\n" + _slice("function ipv4IsGlobal", "function setText(el,t)")
+                + "\n" + _slice("function csvCell", "function exportCsv")
+                + '\nconsole.log(JSON.stringify(["=SUM(A1)","@x","-2","a\\"b","ok"].map(csvCell)));\n')
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+        fh.write(harness2)
+        h2 = fh.name
+    try:
+        cells = json.loads(subprocess.check_output([node, h2], text=True, timeout=30))
+    finally:
+        os.unlink(h2)
+    check("csv: formula-prefix neutralized", cells[0] == "\"'=SUM(A1)\"" and cells[1] == "\"'@x\"" and cells[2] == "\"'-2\"")
+    check("csv: internal quotes doubled", cells[3] == '"a""b"')
+    check("csv: benign cell only quoted", cells[4] == '"ok"')
+
 
 # ---------------------------------------------------------------------------
 # collect_evidence
@@ -123,11 +269,12 @@ def test_collector() -> None:
     check("registry: all actions read-only", all(ce.is_read_only_action(s["action"]) for s in all_steps))
     check("registry: every step has label+product+action", all({"label", "product", "action"} <= set(s) for s in all_steps))
 
+    out = tempfile.mkdtemp(prefix="ali-args-")
     check_raises("args: invalid region rejected", SystemExit,
-                 lambda: ce.parse_args(["--regions", "bad region!", "--out", "/tmp/x"]))
-    a = ce.parse_args(["--regions", "ap-southeast-1,cn-hangzhou", "--out", "/tmp/x"])
+                 lambda: ce.parse_args(["--regions", "bad region!", "--out", out]))
+    a = ce.parse_args(["--regions", "ap-southeast-1,cn-hangzhou", "--out", out])
     check("args: regions parsed", a.regions == ["ap-southeast-1", "cn-hangzhou"])
-    a2 = ce.parse_args(["--include-oss-acl", "--out", "/tmp/x"])
+    a2 = ce.parse_args(["--include-oss-acl", "--out", out])
     check("args: --include-oss-acl implies --include-oss", a2.include_oss is True)
 
     tmp = tempfile.mkdtemp(prefix="ali-selftest-")
@@ -138,9 +285,28 @@ def test_collector() -> None:
     check_raises("ossutil rejects non-readonly subcommand", ValueError,
                  lambda: col._run_ossutil("t", ["rm", "oss://x"]))
 
+    # Hardening: unsafe dynamically-derived identifiers must be rejected.
+    check("safe-id: normal ids/names accepted",
+          ce.is_safe_identifier("sg-abc123") and ce.is_safe_identifier("alice@corp.onaliyun.com"))
+    check("safe-id: flag-like / junk rejected",
+          not ce.is_safe_identifier("-rf") and not ce.is_safe_identifier("a b") and not ce.is_safe_identifier(""))
+
+    # Partition/region mismatch advisory.
+    col_cn = ce.Collector(ce.parse_args(["--dry-run", "--partition", "international",
+                                         "--regions", "cn-hangzhou", "--out", tempfile.mkdtemp()]))
+    col_cn._check_partition_regions()
+    check("partition: cn region under international -> advisory", any("cn-hangzhou" in a for a in col_cn.advisories))
+    col_hk = ce.Collector(ce.parse_args(["--dry-run", "--partition", "international",
+                                         "--regions", "cn-hongkong", "--out", tempfile.mkdtemp()]))
+    col_hk._check_partition_regions()
+    check("partition: cn-hongkong international -> no advisory", col_hk.advisories == [])
+
     col.collect()  # dry-run: must not touch the network
     manifest = json.loads((pathlib.Path(tmp) / "manifest.json").read_text())
     check("dry-run: manifest dryRun=True", manifest.get("dryRun") is True)
+    check("manifest: toolVersion present", manifest.get("toolVersion") == ce.__version__)
+    check("manifest: advisories/coverageGaps keys present",
+          "advisories" in manifest and "coverageGaps" in manifest)
     check("dry-run: commandCount > 0", manifest.get("commandCount", 0) > 0)
     cmds = [c for c in manifest["commands"] if "cmd" in c]
     check("dry-run: no command marked ok", all(c.get("ok") in (None, False) for c in cmds))
@@ -150,9 +316,334 @@ def test_collector() -> None:
     check("dry-run: no errors recorded", errs == [])
 
 
+def _fake_collector(tmp: str, pages: list, extra_args: list[str] | None = None):
+    args = ce.parse_args(["--out", tmp, "--regions", "cn-hangzhou", *(extra_args or [])])
+    col = ce.Collector(args)
+    seq = iter(pages)
+    calls: list = []
+
+    def fake_run(label, product, action, params=None, region=None):  # noqa: ANN001
+        calls.append((label, dict(params or {})))
+        try:
+            return next(seq)
+        except StopIteration:
+            return None
+
+    col.run_aliyun = fake_run  # type: ignore[method-assign]
+    return col, calls
+
+
+def test_pagination() -> None:
+    check("to_int: str", ce._to_int("5") == 5 and ce._to_int("-3") == -3)
+    check("to_int: non-numeric/bool -> None", ce._to_int(True) is None and ce._to_int("x") is None)
+    check("rebuild_nested two-level", ce._rebuild_nested(("A", "B"), [1, 2]) == {"A": {"B": [1, 2]}})
+    check("rebuild_nested one-level", ce._rebuild_nested(("X",), [1]) == {"X": [1]})
+
+    nt = ce._next_page_params({"NextToken": "t1"}, {"MaxResults": 100, "PageNumber": 2})
+    check("next: NextToken wins + drops PageNumber", nt == {"MaxResults": 100, "NextToken": "t1"})
+    mk = ce._next_page_params({"IsTruncated": True, "Marker": "m1"}, {})
+    check("next: Marker/IsTruncated", mk == {"Marker": "m1"})
+    pn = ce._next_page_params({"TotalCount": 250, "PageNumber": 1, "PageSize": 100}, {"PageSize": 100})
+    check("next: PageNumber advances", pn == {"PageSize": 100, "PageNumber": 2})
+    check("next: exhausted -> None",
+          ce._next_page_params({"TotalCount": 250, "PageNumber": 3, "PageSize": 100}, {}) is None)
+    check("next: no pagination markers -> None", ce._next_page_params({"Items": []}, {}) is None)
+
+    # End-to-end PageNumber style: 250 items across 3 pages, all merged, no gap.
+    tmp = tempfile.mkdtemp(prefix="ali-page-")
+    pages = [
+        {"Instances": {"Instance": [{"i": 1}] * 100}, "TotalCount": 250, "PageNumber": 1, "PageSize": 100},
+        {"Instances": {"Instance": [{"i": 2}] * 100}, "TotalCount": 250, "PageNumber": 2, "PageSize": 100},
+        {"Instances": {"Instance": [{"i": 3}] * 50}, "TotalCount": 250, "PageNumber": 3, "PageSize": 100},
+    ]
+    col, calls = _fake_collector(tmp, pages)
+    merged = col._collect_list("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances",
+                               {"PageSize": 100}, ("Instances", "Instance"))
+    check("paginate PageNumber: all 250 merged", len(merged) == 250)
+    check("paginate PageNumber: 3 calls", len(calls) == 3)
+    check("paginate PageNumber: no coverage gap", col.coverage_gaps == [])
+    agg = json.loads((pathlib.Path(tmp) / "raw/ecs/instances/cn-hangzhou.json").read_text())
+    check("paginate: aggregate complete", agg.get("coverageComplete") is True and agg.get("itemCount") == 250)
+
+    # NextToken style
+    col2, _ = _fake_collector(tempfile.mkdtemp(prefix="ali-page2-"),
+                              [{"LoadBalancers": [1, 2], "NextToken": "t1"},
+                               {"LoadBalancers": [3, 4], "NextToken": "t2"},
+                               {"LoadBalancers": [5]}])
+    m2 = col2._collect_list("alb/lb/cn-hangzhou", "alb", "ListLoadBalancers", {"MaxResults": 100}, ("LoadBalancers",))
+    check("paginate NextToken: 5 merged, no gap", len(m2) == 5 and col2.coverage_gaps == [])
+
+    # Marker/IsTruncated style
+    col3, _ = _fake_collector(tempfile.mkdtemp(prefix="ali-page3-"),
+                              [{"Users": {"User": [{"n": "a"}]}, "IsTruncated": True, "Marker": "m1"},
+                               {"Users": {"User": [{"n": "b"}]}, "IsTruncated": False}])
+    m3 = col3._collect_list("ram/users", "ram", "ListUsers", None, ("Users", "User"))
+    check("paginate Marker: 2 merged, no gap", len(m3) == 2 and col3.coverage_gaps == [])
+
+    # --max-pages truncation -> coverage gap (false-negative guard)
+    col4, calls4 = _fake_collector(tempfile.mkdtemp(prefix="ali-page4-"),
+                                   [{"X": [1], "NextToken": "a"}, {"X": [2], "NextToken": "b"},
+                                    {"X": [3], "NextToken": "c"}], extra_args=["--max-pages", "2"])
+    m4 = col4._collect_list("p", "x", "ListX", None, ("X",))
+    check("paginate max-pages: stops at limit", len(calls4) == 2 and len(m4) == 2)
+    check("paginate max-pages: records page-limit gap",
+          any(g.get("reason") == "page-limit" for g in col4.coverage_gaps))
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def test_validation() -> None:
+    def warns(doc):
+        _, w = rr.normalize(doc)
+        return w
+
+    base = {"id": "X", "severity": "High", "title": "t"}
+    check("validate: unknown pillar warns", any("pillar" in x for x in warns({"findings": [{**base, "pillar": "weird"}]})))
+    check("validate: unknown confidence warns",
+          any("confidence" in x for x in warns({"findings": [{**base, "confidence": "maybe"}]})))
+    check("validate: non-bool externalExposure warns",
+          any("externalExposure" in x for x in warns({"findings": [{**base, "externalExposure": "yes"}]})))
+    check("validate: references without url warns",
+          any("references" in x for x in warns({"findings": [{**base, "references": [{"label": "x"}]}]})))
+    check("validate: relatedTo wrong type warns",
+          any("relatedTo" in x for x in warns({"findings": [{**base, "relatedTo": [1, 2]}]})))
+    check("validate: dangling relatedTo warns",
+          any("リンク切れ" in x for x in warns({"findings": [{**base, "relatedTo": ["NOPE"]}]})))
+    check("validate: unsafe id warns", any("アンカー" in x for x in warns({"findings": [{**base, "id": "bad id!"}]})))
+    out, _ = rr.normalize({"findings": [{**base, "confidence": "high"}]})
+    check("validate: confidence normalized to canonical", out["findings"][0]["confidence"] == "High")
+
+    # --strict must refuse to write output and exit non-zero on any warning.
+    bad = pathlib.Path(tempfile.mkdtemp()) / "f.json"
+    bad.write_text(json.dumps({"findings": [{**base, "relatedTo": ["MISSING"]}]}), encoding="utf-8")
+    out_html = str(bad) + ".html"
+    check_raises("strict: warnings cause non-zero exit", SystemExit,
+                 lambda: rr.main([str(bad), "-o", out_html, "--strict"]))
+    check("strict: no output written when aborting", not pathlib.Path(out_html).exists())
+
+    # Bundled example must be schema-clean (zero warnings).
+    example = json.loads((ROOT / "examples" / "findings.example.json").read_text(encoding="utf-8"))
+    check("validate: bundled example has no warnings", warns(example) == [])
+
+
+def test_schema_sync() -> None:
+    schema = json.loads((ROOT / "references" / "findings.schema.json").read_text(encoding="utf-8"))
+    check("schema: valid JSON + draft-07", schema.get("$schema", "").endswith("draft-07/schema#"))
+    props = schema["properties"]["findings"]["items"]["properties"]
+    check("schema: severity enum == code", set(props["severity"]["enum"]) == set(rr.SEVERITIES))
+    check("schema: pillar enum == code", set(props["pillar"]["enum"]) == rr.PILLARS)
+    check("schema: confidence enum == code", set(props["confidence"]["enum"]) == set(rr.CONFIDENCES))
+    check("schema: findings required", schema["properties"]["findings"]["items"]["required"] == ["id", "severity", "title"])
+
+
+def test_multi_account() -> None:
+    # ----- A) AssumeRole credential redaction (security-critical) -----
+    # The real run_aliyun path runs; only the subprocess is faked, so the
+    # redaction logic itself is exercised. The temp secret/token must NOT reach disk.
+    secret, token = "TopSecretAKSecret999XYZ", "STS.FakeSessionToken888ABC"
+    fake_stdout = json.dumps({"Credentials": {"AccessKeyId": "STS.AKID0001",
+                                              "AccessKeySecret": secret, "SecurityToken": token,
+                                              "Expiration": "2026-06-18T00:00:00Z"}})
+    tmp = tempfile.mkdtemp(prefix="ali-ma-")
+    col = ce.Collector(ce.parse_args(["--out", tmp, "--regions", "cn-hangzhou"]))
+    orig = ce.subprocess.run
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=fake_stdout, stderr="")
+    try:
+        creds = col._assume_role("1234567890123456", "ReadOnlyAuditRole")
+    finally:
+        ce.subprocess.run = orig
+    check("assume: creds parsed for in-memory use", bool(creds) and creds["ALIBABA_CLOUD_ACCESS_KEY_SECRET"] == secret)
+    saved = (pathlib.Path(tmp) / "raw/accounts/1234567890123456/_assume.json").read_text(encoding="utf-8")
+    check("assume: temp secret NOT written to disk", secret not in saved and token not in saved)
+    check("assume: saved record is redacted", "redacted: credential material" in saved)
+    check("assume: command log carries no secret", secret not in json.dumps(col.commands))
+
+    # ----- B) member iteration: skip master/self, gap on assume-fail & identity-mismatch -----
+    tmp2 = tempfile.mkdtemp(prefix="ali-ma2-")
+    col2 = ce.Collector(ce.parse_args(["--out", tmp2, "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    col2.save("raw/resourcedirectory/get.json", {"data": {"MasterAccountId": "1000", "RootFolderId": "r-1"}})
+    col2.save("raw/identity/caller-identity.json", {"data": {"AccountId": "1000"}})
+    col2.save("raw/resourcedirectory/accounts.json", {"data": {"Accounts": {"Account": [
+        {"AccountId": "1000", "Status": "CreateSuccess"},   # master -> skipped
+        {"AccountId": "2001", "Status": "CreateSuccess", "DisplayName": "ok"},
+        {"AccountId": "2002", "Status": "CreateSuccess"},   # assume fails
+        {"AccountId": "2003", "Status": "CreateSuccess"},   # identity mismatch
+        {"AccountId": "2004", "Status": "CreateSuccess"},   # raises mid-collection
+    ]}}})
+    col2._assume_role = lambda uid, role: (None if uid == "2002"
+                                           else {"ALIBABA_CLOUD_ACCESS_KEY_ID": "k",
+                                                 "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "s",
+                                                 "ALIBABA_CLOUD_SECURITY_TOKEN": "t"})
+
+    scopes_seen: list[str] = []
+
+    def fake_run_aliyun(label, product, action, params=None, region=None, sensitive=False):
+        scopes_seen.append(col2._scope)
+        if action == "GetCallerIdentity":
+            uid = col2._scope.split("/")[-1] if col2._scope else "1000"
+            return {"AccountId": "9999" if uid == "2003" else uid}  # 2003 -> mismatch
+        if col2._scope == "accounts/2004":
+            raise RuntimeError("boom")  # unexpected error must NOT abort the whole scan
+        return {}
+
+    col2.run_aliyun = fake_run_aliyun  # type: ignore[method-assign]
+    col2._collect_members()
+    results = {a["accountId"]: a["result"] for a in col2.accounts}
+    check("members: master/self excluded", "1000" not in results)
+    check("members: healthy member assessed", results.get("2001") == "assessed")
+    check("members: assume failure -> not assessed", results.get("2002") == "assume-failed")
+    check("members: identity mismatch caught", results.get("2003") == "identity-mismatch")
+    check("members: per-member error isolated (scan continues)", results.get("2004") == "error")
+    reasons = {g.get("reason") for g in col2.coverage_gaps}
+    check("members: failures recorded as coverage gaps",
+          {"assume-failed", "identity-mismatch", "collect-error"} <= reasons)
+    # 2001 collected under its own scope; 2002 (assume-failed) never entered a scope;
+    # the scope is always reset to "" afterward (no cred/scope leakage between members).
+    check("members: healthy member collected under accounts/2001 scope", "accounts/2001" in scopes_seen)
+    check("members: assume-failed member never scoped", "accounts/2002" not in scopes_seen)
+    check("members: scope reset after iteration", col2._scope == "" and col2._cred_env is None)
+
+    # ----- C) AssumeRole passes the action guard; writes still rejected -----
+    check("guard: AssumeRole allowed", ce.is_allowed_action("AssumeRole"))
+    check("guard: read-only check still rejects AssumeRole", not ce.is_read_only_action("AssumeRole"))
+    check("guard: write action still blocked", not ce.is_allowed_action("DeleteInstance"))
+
+    # ----- D) Control Policy attachments cover every folder AND account -----
+    tmp3 = tempfile.mkdtemp(prefix="ali-cp-")
+    col3 = ce.Collector(ce.parse_args(["--out", tmp3, "--regions", "cn-hangzhou", "--include-rd-members"]))
+    col3.save("raw/resourcedirectory/accounts.json",
+              {"data": {"Accounts": {"Account": [{"AccountId": "2001"}, {"AccountId": "2002"}]}}})
+    col3._cp_targets = ["r-root", "fd-1"]
+    seen_targets: list = []
+
+    def fake3(label, product, action, params=None, region=None, sensitive=False):
+        if action == "ListControlPolicyAttachmentsForTarget":
+            seen_targets.append(params.get("TargetId"))
+        return {}
+
+    col3.run_aliyun = fake3  # type: ignore[method-assign]
+    col3._expand_control_policy_attachments()
+    check("cp-attach: covers folders + accounts", set(seen_targets) == {"r-root", "fd-1", "2001", "2002"})
+
+    # ----- E) secret scrubbing of saved text (exact-match, evidence-safe) -----
+    colS = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-scrub-")]))
+    colS._cred_env = {"ALIBABA_CLOUD_ACCESS_KEY_SECRET": "SuperSecretValue12345",
+                      "ALIBABA_CLOUD_SECURITY_TOKEN": "STS.TokTokTok99999"}
+    check("scrub: active secret redacted", "SuperSecretValue12345" not in colS._scrub_secrets("e SuperSecretValue12345 x"))
+    check("scrub: active token redacted", "STS.TokTokTok99999" not in colS._scrub_secrets("t STS.TokTokTok99999"))
+    check("scrub: legit AccessKey ID untouched (not the exact secret)",
+          colS._scrub_secrets("assessing AK LTAI5tAbcdefGH") == "assessing AK LTAI5tAbcdefGH")
+    colNone = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-scrub2-")]))
+    check("scrub: no assumed creds -> text unchanged", colNone._scrub_secrets("LTAI5tKeepMe") == "LTAI5tKeepMe")
+
+    # ----- F) nested MasterAccountId is handled (master excluded) -----
+    colN = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-master-"),
+                                       "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    colN.save("raw/resourcedirectory/get.json", {"data": {"ResourceDirectory": {"MasterAccountId": "5000"}}})
+    colN.save("raw/identity/caller-identity.json", {"data": {"AccountId": "5000"}})
+    colN.save("raw/resourcedirectory/accounts.json",
+              {"data": {"Accounts": {"Account": [{"AccountId": "5000", "Status": "CreateSuccess"}]}}})
+    colN.run_aliyun = lambda *a, **k: {}  # type: ignore[method-assign]
+    colN._assume_role = lambda uid, role: {"x": "y"}  # type: ignore[method-assign]
+    colN._collect_members()
+    check("master (nested MasterAccountId) excluded from member sweep", colN.accounts == [])
+
+    # ----- G) accounts-index.json bridges collector -> report coverage -----
+    tmpI = tempfile.mkdtemp(prefix="ali-idx-")
+    colI = ce.Collector(ce.parse_args(["--out", tmpI, "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    colI.save("raw/identity/caller-identity.json", {"data": {"AccountId": "1000"}})
+    colI.save("raw/resourcedirectory/accounts.json", {"data": {"Accounts": {"Account": [
+        {"AccountId": "1000"}, {"AccountId": "2001"}, {"AccountId": "2002"}, {"AccountId": "2003"}]}}})
+    colI.accounts = [{"accountId": "2001", "result": "assessed"},
+                     {"accountId": "2002", "result": "assume-failed"},
+                     {"accountId": "2003", "result": "identity-mismatch"}]
+    colI._finalize()
+    idx = json.loads((pathlib.Path(tmpI) / "accounts-index.json").read_text(encoding="utf-8"))
+    hint = idx["reportCoverageHint"]
+    check("index: accountsTotal from directory", hint["accountsTotal"] == 4)
+    check("index: assessed = management + assessed members", hint["accountsAssessed"] == 2)
+    check("index: unassessed members listed", set(hint["unassessedAccounts"]) == {"2002", "2003"})
+
+    # ----- H) permission-denied reads become coverage gaps (honesty) -----
+    tmpP = tempfile.mkdtemp(prefix="ali-perm-")
+    colP = ce.Collector(ce.parse_args(["--out", tmpP, "--regions", "cn-hangzhou"]))
+    orig = ce.subprocess.run
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+        returncode=1, stdout="", stderr="Forbidden.RAM: You are not authorized")
+    try:
+        colP.run_aliyun("ecs/security-groups/cn-hangzhou", "ecs", "DescribeSecurityGroups")
+        colP.run_aliyun("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances")  # same scope
+    finally:
+        ce.subprocess.run = orig
+    check("perm: denied reads counted per scope", colP._perm_denied.get("(management)") == 2)
+    colP._finalize()
+    pgaps = [g for g in colP.coverage_gaps if g.get("reason") == "permission-denied"]
+    check("perm: one deduped coverage gap per scope", len(pgaps) == 1 and pgaps[0]["deniedReads"] == 2)
+    mP = json.loads((pathlib.Path(tmpP) / "manifest.json").read_text(encoding="utf-8"))
+    check("perm: coverageComplete=false when reads blocked", mP["coverageComplete"] is False)
+
+    tmpE = tempfile.mkdtemp(prefix="ali-ene-")
+    colE = ce.Collector(ce.parse_args(["--out", tmpE, "--regions", "cn-hangzhou"]))
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+        returncode=1, stdout="", stderr="EntityNotExist.Service: not enabled")
+    try:
+        colE.run_aliyun("config/rules/cn-hangzhou", "config", "ListConfigRules")
+    finally:
+        ce.subprocess.run = orig
+    check("perm: EntityNotExist is NOT a permission gap (service simply off)", colE._perm_denied == {})
+
+    check("coverage: banner caps long unassessed list", "slice(0,12)" in rr._TEMPLATE and "…他" in rr._TEMPLATE)
+
+    # ----- I) cross-account rollup (widespread misconfig view) -----
+    tmpl = rr._TEMPLATE
+    check("rollup: renderer + panel present", "function renderRollup" in tmpl and 'id="rollupPanel"' in tmpl)
+    check("rollup: findingType in search + CSV", "f.findingType" in tmpl and '["findingType","FindingType"]' in tmpl)
+    ft, wft = rr.normalize({"findings": [
+        {"id": "A", "severity": "Critical", "title": "t", "account": "1111111111111111", "findingType": "oss-public"},
+        {"id": "B", "severity": "High", "title": "t", "account": "2222222222222222", "findingType": "oss-public"},
+        {"id": "C", "severity": "Low", "title": "t", "account": "2222222222222222", "findingType": "sg-open"}]})
+    check("rollup: findingType passes validation", wft == [])
+    _, wftb = rr.normalize({"findings": [{"id": "A", "severity": "High", "title": "t", "findingType": 5}]})
+    check("rollup: non-string findingType warns", any("findingType" in x for x in wftb))
+    # Replicate the grouping logic to assert "oss-public spans 2 accounts".
+    groups: dict = {}
+    for f in ft["findings"]:
+        k = f.get("findingType")
+        if not k:
+            continue
+        groups.setdefault(k, set()).add(f.get("account"))
+    check("rollup: oss-public spans 2 accounts", len(groups["oss-public"]) == 2)
+    check("rollup: sg-open spans 1 account", len(groups["sg-open"]) == 1)
+
+
+def test_deploy_templates() -> None:
+    tp = json.loads((ROOT / "deploy" / "trust-policy.json").read_text(encoding="utf-8"))
+    st = tp["Statement"][0]
+    check("deploy: trust policy allows sts:AssumeRole only",
+          st["Action"] == "sts:AssumeRole" and st["Effect"] == "Allow")
+    check("deploy: trust policy parameterizes the assessment account",
+          "ASSESSMENT_ACCOUNT_UID" in json.dumps(tp))
+    tf = (ROOT / "deploy" / "assessment-role.tf").read_text(encoding="utf-8")
+    check("deploy: role attaches ReadOnlyAccess (System)",
+          "ReadOnlyAccess" in tf and 'policy_type = "System"' in tf)
+    check("deploy: role grants NO Administrator/write policy", "AdministratorAccess" not in tf)
+    check("deploy: role name is configurable (matches --assume-role-name)", "role_name" in tf)
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
+    print("== validation / schema ==")
+    test_validation()
+    test_schema_sync()
+    test_deploy_templates()
+    print("== multi-account (assume-role) ==")
+    test_multi_account()
+    print("== mask parity (python ⇆ in-browser) ==")
+    test_mask_parity()
+    print("== pagination ==")
+    test_pagination()
     print("== collect_evidence ==")
     test_collector()
     print()

@@ -1,0 +1,94 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/ghyuhei/alibaba-cloud-config-assessment/findings.schema.json",
+  "title": "Alibaba Cloud assessment findings.json",
+  "description": "Contract between the assessment and scripts/render_report.py. Keep in sync with references/findings-schema.md and render_report.py (selftest enforces the enums).",
+  "type": "object",
+  "required": ["findings"],
+  "additionalProperties": true,
+  "properties": {
+    "schemaVersion": {"type": "string"},
+    "report": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "title": {"type": "string"},
+        "generatedAt": {"type": "string"},
+        "reportId": {"type": "string"},
+        "partition": {"type": "string", "enum": ["china", "international"]},
+        "scope": {"type": "string", "enum": ["single-account", "resource-directory"]},
+        "assessmentType": {"type": "string", "enum": ["artifact", "live", "delta", "remediation"]},
+        "target": {"type": "string"},
+        "regions": {"type": "array", "items": {"type": "string"}},
+        "evidenceLocation": {"type": "string"},
+        "expectedStateBasis": {"type": "string"},
+        "constraints": {"type": "string"},
+        "assessor": {"type": "string"}
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "overview": {"type": "string"},
+        "topRisks": {"type": "array", "items": {"type": "string"}},
+        "immediateActions": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "description": "Assessment completeness (esp. multi-account). Surfaced as a banner so a partial scan never looks complete.",
+      "additionalProperties": true,
+      "properties": {
+        "accountsAssessed": {"type": "integer"},
+        "accountsTotal": {"type": "integer"},
+        "unassessedAccounts": {"type": "array", "items": {"type": "string"}},
+        "incomplete": {"type": "boolean"},
+        "notes": {"type": "string"}
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "title"],
+        "additionalProperties": true,
+        "properties": {
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"},
+          "severity": {"type": "string", "enum": ["Critical", "High", "Medium", "Low", "Info"]},
+          "pillar": {"type": "string", "enum": ["security", "cost", "best-practice"]},
+          "domain": {"type": "string"},
+          "account": {"type": "string", "description": "Account UID / display name (multi-account / Resource Directory)"},
+          "findingType": {"type": "string", "description": "Stable slug (e.g. oss-public-bucket) for cross-account rollup of the same misconfiguration"},
+          "title": {"type": "string"},
+          "scope": {"type": "string"},
+          "evidence": {"type": "string"},
+          "current": {"type": "string"},
+          "expected": {"type": "string"},
+          "gap": {"type": "string"},
+          "risk": {"type": "string"},
+          "remediation": {"type": "string"},
+          "validation": {"type": "string"},
+          "owner": {"type": "string"},
+          "confidence": {"type": "string", "enum": ["High", "Medium", "Low"]},
+          "source": {"type": "string"},
+          "externalExposure": {"type": "boolean"},
+          "estimatedSavings": {"type": "string"},
+          "tags": {"type": "array", "items": {"type": "string"}},
+          "relatedTo": {"type": "array", "items": {"type": "string"}},
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["url"],
+              "properties": {
+                "url": {"type": "string"},
+                "label": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -44,6 +44,20 @@
 
 > すべてプレーンテキストとして安全に描画される(HTMLは解釈しない)。Markdownの見出し記法等は使わず、素の文章+改行で書く。
 
+## coverage（任意, オブジェクト）— マルチアカウントの網羅性
+
+```jsonc
+{
+  "accountsAssessed": 2,                 // 評価できたアカウント数
+  "accountsTotal": 4,                    // 対象アカウント総数
+  "unassessedAccounts": ["778899", "990011"], // 未評価アカウント(UID/表示名。マスク対象)
+  "incomplete": true,                    // 任意。明示的に未完了とする
+  "notes": "メンバー2件が権限不足で未評価 (EVIDENCE-001)" // 任意
+}
+```
+
+`--rd-assess-members` の `manifest.json`(`memberAccounts[]` / `coverageGaps`)から埋める。**未評価があると、レポート先頭に警告バナーが出て「部分スキャンが完全に見える」事故を防ぐ**。`accountsAssessed < accountsTotal` か `unassessedAccounts` が非空か `incomplete:true` でバナー表示。
+
 ## findings（必須, 配列）
 
 各要素:
@@ -54,6 +68,8 @@
   "severity": "Critical",          // 必須。"Critical"|"High"|"Medium"|"Low"|"Info"
   "pillar": "security",            // 必須。"security"|"cost"|"best-practice"
   "domain": "external-exposure",   // 任意。finding-taxonomy.md の domain
+  "account": "1234567890123456",   // 任意。マルチアカウント(Resource Directory)時の対象アカウントUID/表示名。HTMLで絞り込み可
+  "findingType": "oss-public-bucket", // 任意。横断集約用の安定slug。同一設定不備を複数アカウントでまとめ「影響Nアカウント」を表示
   "title": "OSSバケットが匿名書き込み可能", // 必須
   "scope": "acct 1234****:oss/<bucket>",   // 任意
   "evidence": "ossutil stat → ACL=public-read-write", // 任意
@@ -69,6 +85,7 @@
   "externalExposure": true,        // 任意(bool)。外部公開ベクタなら true → 先頭サマリに集約
   "estimatedSavings": "",          // 任意。costのみ。例 "¥約12,000/月"
   "tags": ["oss", "anonymous-write"], // 任意(文字列配列)
+  "relatedTo": ["EXPOSURE-003", "CP-001"], // 任意。関連finding ID配列(複合リスク/attack path)。HTMLで相互リンク化
   "references": [                  // 任意。関連リンク(配列)
     { "label": "Block Public Access", "url": "https://www.alibabacloud.com/help/en/oss/user-guide/block-public-access" }
   ]
@@ -83,12 +100,19 @@ HTMLレポート上で各findingに付く、レビュアー編集用フィール
 - `comment`: 自由記入
 - `reviewOwner`: レビュー時のowner上書き(任意)
 
-## 検証ルール（render_report.py が行う最低限のチェック）
+## 検証ルール（render_report.py が行うチェック）
 
 - トップレベルに `findings`(配列)が必須。`report` は無ければ既定で補完。
 - 各findingに `id`・`severity`・`title` が必須。`severity` は5種のいずれか(未知値は `Info` 扱い+警告)。
-- `id` は重複不可(重複時は警告し、後勝ちにせず両方残すが状態保存キーが衝突しうるため修正を促す)。
+- `id` は重複不可、かつ `[A-Za-z0-9._:-]` 推奨(DOM id・`#f-<id>` ディープリンク・localStorageキーに使うため)。
+- `pillar`(security|cost|best-practice)・`confidence`(High|Medium|Low)は enum 検証(未知値は警告、confidenceは大文字小文字を正規化)。
+- `externalExposure` は真偽値、`references` は各要素に `url` 必須、`relatedTo`/`tags` は文字列配列。`relatedTo` の参照先が存在しなければ「リンク切れ」警告。
 - 文字列はすべてプレーンテキストとして扱い、HTMLとして解釈しない(XSS対策)。
+
+### 機械可読スキーマと厳格モード
+
+- 形式定義: [`findings.schema.json`](findings.schema.json)(JSON Schema draft-07)。外部の検証ツール(`ajv` 等)でも使える。enumはselftestで `render_report.py` と同期検証している。
+- `python3 scripts/render_report.py findings.json --strict -o out.html` は、上記の警告が1件でもあれば**出力せず非ゼロ終了**する。CIや確定レポート生成前の品質ゲートに使う。
 
 ## 最小例
 

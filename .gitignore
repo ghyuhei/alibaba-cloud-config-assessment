@@ -10,9 +10,15 @@ raw/
 
 # Generated reports / review state (root-level; examples/ is intentionally tracked)
 /findings.json
+/findings*.json
 /*.html
+/*.csv
+errors.json
+manifest.json
+accounts-index.json
 *.review.json
 *.annotated.html
+*.public.html
 
 # OS / editor
 .DS_Store

@@ -51,20 +51,48 @@ aliyun ram GetAccountSummary                     # 要確認(アカウント全�
 
 ```bash
 aliyun resourcemanager GetResourceDirectory                       # 確認済: RD有無/管理アカウント
+aliyun resourcemanager GetControlPolicyEnablementStatus           # 確認済(コレクタが収集): CP機能の有効/無効
 aliyun resourcemanager ListAccounts                               # 確認済: 全メンバー
 aliyun resourcemanager ListFoldersForParent --ParentFolderId <r-id>  # 確認済: folder階層(rootから再帰)
 aliyun resourcemanager GetFolder --FolderId <fd-id>               # 確認済
-aliyun resourcemanager ListControlPolicies --PolicyType Custom    # 確認済(System/Custom)
-aliyun resourcemanager GetControlPolicy --PolicyId <cp-id>        # 要確認
-aliyun resourcemanager ListControlPolicyAttachmentsForTarget --TargetId <id>  # 要確認
-# 委任管理一覧(ListDelegatedAdministrators 相当) → 要API Explorer確認
+aliyun resourcemanager ListControlPolicies --PolicyType System    # 確認済(コレクタが System/Custom 両方収集)
+aliyun resourcemanager ListControlPolicies --PolicyType Custom    # 確認済
+aliyun resourcemanager GetControlPolicy --PolicyId <cp-id>        # 確認済: ポリシー文書(本文)
+aliyun resourcemanager ListControlPolicyAttachmentsForTarget --TargetId <id>  # 確認済(コレクタが folder/account ごとに収集): どこに付いているか
+aliyun resourcemanager ListDelegatedAdministrators                # 確認済(コレクタが収集): 委任管理アカウント
+aliyun resourcemanager ListDelegatedServicesForAccount --AccountId <id>  # 要確認: アカウント別の委任サービス
 ```
 
 読み解き:
 
 - **Control Policyは権限を付与しない**(上限=境界)。`Allow` だけを見て権限ありと判断しない。
-- folder付与のControl Policyは配下に継承される。継承込みで有効上限を評価する。
-- 管理アカウントにはControl Policyが効かない前提で抜け道を見る。
+- folder付与のControl Policyは配下に継承される。`ListControlPolicyAttachmentsForTarget`(コレクタが root/folder/各アカウントで収集)で**実際にどこに付いているか**を確認し、継承込みで有効上限を評価する。**機能が無効(`GetControlPolicyEnablementStatus`)なら、いくらポリシーがあってもガードレールは効いていない。**
+- 管理アカウントにはControl Policyが効かない前提で抜け道を見る。委任管理(`ListDelegatedAdministrators`)が監査/セキュリティアカウントに寄っているか、管理アカウント依存になっていないかを見る。
+
+### クロスアカウント収集（メンバーの実設定を見る）
+
+RD構造だけでなく**各メンバーの実際の設定**を評価するには、管理/委任アカウントの認証から各メンバーへ `AssumeRole` する。`collect_evidence.py --rd-assess-members` が自動化する(`raw/accounts/<uid>/`)。手動なら:
+
+```bash
+# 1) メンバー一覧(確認済)
+aliyun resourcemanager ListAccounts
+# 2) 各メンバーへ読み取りロールをAssumeRole(認証。確認済: STS AssumeRole)
+aliyun sts AssumeRole --RoleArn acs:ram::<member-uid>:role/<readonly-role> --RoleSessionName alicloud-assess
+# 3) 返ってきた一時認証情報を環境変数に入れて、当該メンバーで読み取り専用収集
+export ALIBABA_CLOUD_ACCESS_KEY_ID=...      # AssumeRole応答のAccessKeyId
+export ALIBABA_CLOUD_ACCESS_KEY_SECRET=...  # 〃 AccessKeySecret（ログ/履歴に残さない）
+export ALIBABA_CLOUD_SECURITY_TOKEN=...     # 〃 SecurityToken
+aliyun sts GetCallerIdentity                # ★必ず想定アカウントに解決するか検証(誤帰属防止)
+aliyun ecs DescribeSecurityGroups --RegionId <r>   # 以降は通常の読み取り専用収集
+```
+
+読み解き / 注意:
+
+- **AssumeRoleは認証であり変更操作ではない**。assume後も収集は `Describe/List/Get/Query/Head` に限定する。
+- 一時認証情報は**環境変数**で渡し、コマンドライン・履歴・ファイルに残さない。`unset` で後始末する。
+- **identityを必ず検証**する。env認証が効かず既定プロファイル(管理アカウント)で動くと、別アカウントのデータを誤って当該メンバーに帰属させる。`GetCallerIdentity` の `AccountId` が一致しなければそのメンバーは未評価扱い(`EVIDENCE-*`)。
+- assume できないメンバー(ロール未展開/権限不足)は「問題なし」ではなく**未評価**(`EVIDENCE-*`)。
+- 評価ロールは**最小権限の読み取り専用**にし、assume 可能元を評価アカウントに限定する。`ResourceDirectoryAccountAccessRole` は AdministratorAccess なので、可能なら専用の読み取りロールを使う。
 
 ## 3. ネットワーク露出（regionごと, product `ecs`/`vpc`/`slb`/`alb`/`nlb`/`eipanycast`）
 
@@ -171,16 +199,25 @@ aliyun cms DescribeMetricList --Namespace acs_ecs_dashboard --MetricName CPUUtil
 
 ## ページング（網羅性）
 
-Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は `PageSize`/`MaxResults` を上限付近(<=100)に上げて取得するが、**1ページ分の上限スナップショット**である。
+Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は3方式のページング(`PageNumber`/`PageSize`+`TotalCount`、`Marker`+`IsTruncated`、`NextToken`)を**自動でたどり全件マージ**する。各ページは `raw/<label>.pNN.json` に、統合結果は `raw/<label>.json`(`coverageComplete` 付き)に保存する。
 
-- 100件を超えるリソース型(安全组、ECS、ディスク等)は**全件取得できていない可能性**がある。
-- 全件が必要なときは、`PageNumber` を増やす / `NextToken`・`Marker` をたどる、または **Cloud Config / Resource Center(资源中心)** の集約一覧と突き合わせる。
-- 取得が打ち切られた範囲は「評価済み」と扱わず、`EVIDENCE-*` finding にして網羅性を明示する。
-- 安全组ルール展開(`DescribeSecurityGroupAttribute`)は先頭ページの安全组 + `--max-sg-attributes` 件まで。
+- 既定で1リスト最大 `--max-pages`(=20)ページまで。これを超えた場合は `manifest.json` の `coverageGaps` に `page-limit` として記録され、`README.txt` の `COVERAGE:` 行が `GAP(S)` を示す。**打ち切りを「評価済み」と扱わない**。
+- 安全组ルール展開(`DescribeSecurityGroupAttribute`)は安全组 `--max-sg-attributes`(=100)件まで。超過時は `sg-attr-limit` gapを記録(未展開の安全组に `0.0.0.0/0` があれば見落とす)。
+- 巨大環境では `--max-pages` / `--max-sg-attributes` / `--max-oss-buckets` を上げる、または **Cloud Config / Resource Center(资源中心)** の集約一覧と突き合わせる。
+- `coverageGaps` が空でない限り、その範囲は `EVIDENCE-*` finding にして網羅性を明示する。手動で確認するなら以下:
+
+```bash
+# PageNumber 方式(ECS/VPC/SLB/RDS/Redis/KMS): TotalCount まで PageNumber を増やす
+aliyun ecs DescribeInstances --RegionId <r> --PageSize 100 --PageNumber 2
+# NextToken 方式(ALB/NLB/Config/ResourceManager): 応答の NextToken を渡す
+aliyun alb ListLoadBalancers --RegionId <r> --MaxResults 100 --NextToken <token>
+# Marker 方式(RAM/IMS): IsTruncated=true の間 Marker を渡す
+aliyun ram ListUsers --Marker <marker>
+```
 
 ## 失敗時の扱い
 
-- `Forbidden.RAM` / `NoPermission` / `Forbidden`: 権限不足。必要な読み取りポリシー/アカウントを明記し `EVIDENCE-*`。「問題なし」と読み替えない。
+- `Forbidden.RAM` / `NoPermission` / `Forbidden`: 権限不足。必要な読み取りポリシー/アカウントを明記し `EVIDENCE-*`。「問題なし」と読み替えない。**コレクタは権限不足の読み取りを scope ごとに `manifest.json` の `coverageGaps`(`permission-denied`)として自動記録し、`coverageComplete` を false にする**(権限で塞がれた範囲を「完全」と言わない)。`EntityNotExist` 等(サービス未有効)とは区別する。
 - `InvalidRegionId` / エンドポイント解決失敗: region/partition違い、または当該regionでサービス未提供。
 - `<Action> not found` / `unknown` : CLIメタデータ未対応 or Action名違い → API Explorerで正名確認。CLIバージョンを証跡化。
 - `EntityNotExist.*` / `ResourceNotFound`: サービス未有効 or ID違い。未有効と未提供を分ける。

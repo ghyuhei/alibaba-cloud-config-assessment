@@ -4,22 +4,35 @@
 The script shells out to the Alibaba Cloud CLI (``aliyun``) and, optionally,
 ``ossutil`` for OSS, and writes JSON evidence files. It NEVER calls anything
 outside read-only API actions (``Describe*`` / ``List*`` / ``Get*`` /
-``Query*`` / ``Head*``). The read-only allow-list is enforced both for the
-static collection registry (validated at startup, even in --dry-run) and for
-every individual call.
+``Query*`` / ``Head*``), with one non-mutating exception used only for
+cross-account collection: ``AssumeRole`` (authentication, not a resource
+change). The allow-list is enforced for the static registry (validated at
+startup, even in --dry-run) and for every individual call.
 
 It does not modify any cloud resource, does not pass credentials on the command
-line (it relies on an ``aliyun`` CLI profile), and never echoes AccessKey
-material it might read.
+line (it relies on an ``aliyun`` CLI profile, or assumed-role temp credentials
+injected via the environment), and never writes AccessKey/STS material to disk
+(the AssumeRole response is redacted from the saved record).
+
+Multi-account (Resource Directory): with ``--rd-assess-members`` the collector
+enumerates every member account, AssumeRoles into a read-only role in each, and
+collects its posture under ``raw/accounts/<uid>/``. The assumed identity is
+verified per account so data is never misattributed; any account that cannot be
+assessed becomes a coverage gap, never a silent "clean".
 
 Usage:
     # show the read-only command plan without touching the network
     python3 collect_evidence.py --profile ro --partition international \
         --regions ap-southeast-1,cn-hangzhou --out ./evidence --dry-run
 
-    # collect after approval
+    # single account
     python3 collect_evidence.py --profile ro --partition international \
         --regions ap-southeast-1,cn-hangzhou --out ./evidence
+
+    # whole Resource Directory (management/delegated creds)
+    python3 collect_evidence.py --profile mgmt-ro --partition international \
+        --all-regions --rd-assess-members --assume-role-name ReadOnlyAuditRole \
+        --out ./evidence
 """
 
 from __future__ import annotations
@@ -33,17 +46,57 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
+__version__ = "1.2.0"
+
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
+# Authentication actions that are NOT resource mutations. AssumeRole only mints a
+# temporary session; every call made with that session is still gated by the
+# read-only prefix check, so cross-account collection cannot modify anything.
+AUTH_ACTIONS = frozenset({"AssumeRole"})
+# Default cross-account role auto-created for accounts CREATED inside a Resource
+# Directory (invited accounts usually need a custom read-only role: --assume-role-name).
+DEFAULT_RD_ROLE = "ResourceDirectoryAccountAccessRole"
 READ_TIMEOUT_SECONDS = 90
 REGION_RE = re.compile(r"^[a-z]{2,}-[a-z0-9-]+$")
+# Conservative shape for dynamically-derived resource IDs / RAM logon names that
+# we interpolate into subsequent calls. Must start alphanumeric (so a value can
+# never be mistaken for a CLI flag) and stay within a sane charset/length.
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,128}$")
+# Transient server-side conditions worth retrying with backoff (read-only, so
+# retries are always safe). Matched case-insensitively against stderr.
+RETRYABLE_RE = re.compile(
+    r"Throttling|RequestThrottled|ServiceUnavailable|InternalError|"
+    r"SDK\.ServerUnreachable|i/o timeout|connection reset|Client\.Timeout",
+    re.IGNORECASE,
+)
+# A read blocked by permissions means "we could not see this", which is a COVERAGE
+# gap (not 'clean') — distinct from EntityNotExist/ResourceNotFound which mean the
+# resource/service genuinely is not configured.
+PERMISSION_DENIED_RE = re.compile(
+    r"Forbidden|NoPermission|AccessDenied|NotAuthorized|InvalidAccessKeyId|"
+    r"\bUnauthorized\b|STS\.Forbidden|Forbidden\.RAM",
+    re.IGNORECASE,
+)
 # ossutil read-only subcommands we are willing to run.
 OSSUTIL_READONLY = {"ls", "stat", "bucket-policy"}
 
 
 def is_read_only_action(action: str) -> bool:
     return action.startswith(READ_ONLY_PREFIXES)
+
+
+def is_allowed_action(action: str) -> bool:
+    """Read-only actions plus the non-mutating auth action(s) we need for
+    cross-account collection (AssumeRole)."""
+    return is_read_only_action(action) or action in AUTH_ACTIONS
+
+
+def is_safe_identifier(value: Any) -> bool:
+    """True if a dynamically-derived id/name is safe to interpolate into a call."""
+    return isinstance(value, str) and bool(SAFE_ID_RE.match(value))
 
 
 def safe_path_part(part: str) -> str:
@@ -57,42 +110,81 @@ def safe_path_part(part: str) -> str:
 # Dynamic per-resource expansions (security group rules, per-user access keys,
 # OSS bucket stat) are handled separately after the relevant list call.
 # --------------------------------------------------------------------------
-GLOBAL_STEPS: list[dict[str, Any]] = [
+# Each list step carries an ``items`` path = where the array lives in the JSON
+# response, so the paginator can merge every page and report coverage. Steps
+# without ``items`` are single-shot reads (GetCallerIdentity, GetPasswordPolicy…).
+#
+# ACCOUNT_GLOBAL_STEPS are per-account (identity + RAM): they run for the
+# management account AND, with --rd-assess-members, inside every member account
+# (via AssumeRole). ORG_GLOBAL_STEPS are Resource-Directory-wide and run ONCE,
+# only against the management/delegated account.
+ACCOUNT_GLOBAL_STEPS: list[dict[str, Any]] = [
     {"label": "identity/caller-identity", "product": "sts", "action": "GetCallerIdentity"},
-    {"label": "ram/users", "product": "ram", "action": "ListUsers"},
-    {"label": "ram/groups", "product": "ram", "action": "ListGroups"},
+    {"label": "ram/users", "product": "ram", "action": "ListUsers", "items": ("Users", "User")},
+    {"label": "ram/groups", "product": "ram", "action": "ListGroups", "items": ("Groups", "Group")},
     {"label": "ram/password-policy", "product": "ram", "action": "GetPasswordPolicy"},
     {"label": "ram/policies-system", "product": "ram", "action": "ListPolicies",
-     "params": {"PolicyType": "System"}},
+     "params": {"PolicyType": "System"}, "items": ("Policies", "Policy")},
     {"label": "ram/policies-custom", "product": "ram", "action": "ListPolicies",
-     "params": {"PolicyType": "Custom"}},
-    {"label": "resourcedirectory/get", "product": "resourcemanager", "action": "GetResourceDirectory"},
-    {"label": "resourcedirectory/control-policies-custom", "product": "resourcemanager",
-     "action": "ListControlPolicies", "params": {"PolicyType": "Custom"}},
+     "params": {"PolicyType": "Custom"}, "items": ("Policies", "Policy")},
 ]
+
+ORG_GLOBAL_STEPS: list[dict[str, Any]] = [
+    {"label": "resourcedirectory/get", "product": "resourcemanager", "action": "GetResourceDirectory"},
+    {"label": "resourcedirectory/control-policy-enablement", "product": "resourcemanager",
+     "action": "GetControlPolicyEnablementStatus"},
+    {"label": "resourcedirectory/control-policies-custom", "product": "resourcemanager",
+     "action": "ListControlPolicies", "params": {"PolicyType": "Custom"},
+     "items": ("ControlPolicies", "ControlPolicy")},
+    {"label": "resourcedirectory/control-policies-system", "product": "resourcemanager",
+     "action": "ListControlPolicies", "params": {"PolicyType": "System"},
+     "items": ("ControlPolicies", "ControlPolicy")},
+    {"label": "resourcedirectory/delegated-admins", "product": "resourcemanager",
+     "action": "ListDelegatedAdministrators", "items": ("Accounts", "Account")},
+]
+
+# Back-compat alias: the full set of global read steps (validator/tests use this).
+GLOBAL_STEPS: list[dict[str, Any]] = ACCOUNT_GLOBAL_STEPS + ORG_GLOBAL_STEPS
 
 # Steps that need the resource directory to be enabled (added only if RD present
 # and --include-rd-members is set).
 RD_MEMBER_STEPS: list[dict[str, Any]] = [
-    {"label": "resourcedirectory/accounts", "product": "resourcemanager", "action": "ListAccounts"},
-    {"label": "config/aggregators", "product": "config", "action": "ListAggregators"},
+    {"label": "resourcedirectory/accounts", "product": "resourcemanager", "action": "ListAccounts",
+     "items": ("Accounts", "Account")},
+    {"label": "config/aggregators", "product": "config", "action": "ListAggregators",
+     "items": ("AggregatorsResult", "Aggregators")},
 ]
 
 # PageSize/MaxResults raise the default page (often 10) toward the documented max.
-# These are first-page snapshots; see _finalize() coverageNote for the truncation caveat.
+# The paginator follows PageNumber/Marker/NextToken across pages; see _finalize()
+# coverage for any list that still hit --max-pages.
 REGIONAL_STEPS: list[dict[str, Any]] = [
-    {"label": "ecs/instances", "product": "ecs", "action": "DescribeInstances", "params": {"PageSize": 100}},
-    {"label": "ecs/security-groups", "product": "ecs", "action": "DescribeSecurityGroups", "params": {"PageSize": 100}},
-    {"label": "ecs/disks", "product": "ecs", "action": "DescribeDisks", "params": {"PageSize": 100}},
-    {"label": "vpc/vpcs", "product": "vpc", "action": "DescribeVpcs", "params": {"PageSize": 50}},
-    {"label": "vpc/eip-addresses", "product": "vpc", "action": "DescribeEipAddresses", "params": {"PageSize": 100}},
-    {"label": "vpc/nat-gateways", "product": "vpc", "action": "DescribeNatGateways", "params": {"PageSize": 50}},
-    {"label": "slb/load-balancers", "product": "slb", "action": "DescribeLoadBalancers"},
-    {"label": "alb/load-balancers", "product": "alb", "action": "ListLoadBalancers", "params": {"MaxResults": 100}},
-    {"label": "rds/db-instances", "product": "rds", "action": "DescribeDBInstances", "params": {"PageSize": 100}},
-    {"label": "redis/instances", "product": "r-kvstore", "action": "DescribeInstances", "params": {"PageSize": 100}},
-    {"label": "kms/keys", "product": "kms", "action": "ListKeys", "params": {"PageSize": 100}},
-    {"label": "config/rules", "product": "config", "action": "ListConfigRules", "params": {"MaxResults": 100}},
+    {"label": "ecs/instances", "product": "ecs", "action": "DescribeInstances",
+     "params": {"PageSize": 100}, "items": ("Instances", "Instance")},
+    {"label": "ecs/security-groups", "product": "ecs", "action": "DescribeSecurityGroups",
+     "params": {"PageSize": 100}, "items": ("SecurityGroups", "SecurityGroup")},
+    {"label": "ecs/disks", "product": "ecs", "action": "DescribeDisks",
+     "params": {"PageSize": 100}, "items": ("Disks", "Disk")},
+    {"label": "vpc/vpcs", "product": "vpc", "action": "DescribeVpcs",
+     "params": {"PageSize": 50}, "items": ("Vpcs", "Vpc")},
+    {"label": "vpc/eip-addresses", "product": "vpc", "action": "DescribeEipAddresses",
+     "params": {"PageSize": 100}, "items": ("EipAddresses", "EipAddress")},
+    {"label": "vpc/nat-gateways", "product": "vpc", "action": "DescribeNatGateways",
+     "params": {"PageSize": 50}, "items": ("NatGateways", "NatGateway")},
+    {"label": "slb/load-balancers", "product": "slb", "action": "DescribeLoadBalancers",
+     "items": ("LoadBalancers", "LoadBalancer")},
+    {"label": "alb/load-balancers", "product": "alb", "action": "ListLoadBalancers",
+     "params": {"MaxResults": 100}, "items": ("LoadBalancers",)},
+    {"label": "nlb/load-balancers", "product": "nlb", "action": "ListLoadBalancers",
+     "params": {"MaxResults": 100}, "items": ("LoadBalancers",)},
+    {"label": "rds/db-instances", "product": "rds", "action": "DescribeDBInstances",
+     "params": {"PageSize": 100}, "items": ("Items", "DBInstance")},
+    {"label": "redis/instances", "product": "r-kvstore", "action": "DescribeInstances",
+     "params": {"PageSize": 100}, "items": ("Instances", "KVStoreInstance")},
+    {"label": "kms/keys", "product": "kms", "action": "ListKeys",
+     "params": {"PageSize": 100}, "items": ("Keys", "Key")},
+    {"label": "config/rules", "product": "config", "action": "ListConfigRules",
+     "params": {"MaxResults": 100}, "items": ("ConfigRules", "ConfigRuleList")},
 ]
 
 
@@ -103,7 +195,26 @@ class Collector:
         self.raw = self.out / "raw"
         self.errors: list[dict[str, Any]] = []
         self.commands: list[dict[str, Any]] = []
+        # Coverage gaps are first-class: anything that may cause a FALSE NEGATIVE
+        # (truncated list, skipped scope) is recorded so the assessment can raise
+        # an EVIDENCE-* finding instead of silently reporting "clean".
+        self.coverage_gaps: list[dict[str, Any]] = []
+        # Non-fatal advisories (wrong partition, root principal, …) that the
+        # assessor should see but that don't block collection.
+        self.advisories: list[str] = []
+        # Per-member-account collection outcome (multi-account / Resource Directory).
+        self.accounts: list[dict[str, Any]] = []
+        # Count of permission-denied reads per scope (deduped into one coverage gap
+        # per scope at finalize, so a no-perms account doesn't flood the gap list).
+        self._perm_denied: dict[str, int] = {}
+        # RD targets (root + folders) discovered during recursion, for Control
+        # Policy attachment evidence (where guardrails actually apply).
+        self._cp_targets: list[str] = []
         self.cli_version: str | None = None
+        # Multi-account scope: when set, evidence is written under raw/<scope>/ and
+        # calls use assumed-role temp creds (env) instead of the management profile.
+        self._scope = ""
+        self._cred_env: dict[str, str] | None = None
         self.out.mkdir(parents=True, exist_ok=True)
         self.raw.mkdir(parents=True, exist_ok=True)
 
@@ -119,13 +230,15 @@ class Collector:
         )
 
     def raw_path_for(self, label: str) -> pathlib.Path:
-        parts = [safe_path_part(p) for p in label.split("/") if p] or ["command"]
+        scope = f"{self._scope}/" if self._scope else ""
+        parts = [safe_path_part(p) for p in (scope + label).split("/") if p] or ["command"]
         return self.raw.joinpath(*parts[:-1], f"{parts[-1]}.json")
 
     # ----- command execution ---------------------------------------------
     def run_aliyun(self, label: str, product: str, action: str,
-                   params: dict[str, Any] | None = None, region: str | None = None) -> Any:
-        if not is_read_only_action(action):
+                   params: dict[str, Any] | None = None, region: str | None = None,
+                   sensitive: bool = False) -> Any:
+        if not is_allowed_action(action):
             raise ValueError(f"refusing non-read-only action: {product} {action}")
         params = dict(params or {})
         if region:
@@ -134,7 +247,12 @@ class Collector:
         cmd = ["aliyun", product, action]
         for key, value in params.items():
             cmd += [f"--{key}", str(value)]
-        if self.args.profile:
+        # Assumed-role temp creds go through the environment, never the command
+        # line; with a profile we pass --profile. (cmd is logged; env is not.)
+        env = os.environ.copy()
+        if self._cred_env:
+            env.update(self._cred_env)
+        elif self.args.profile:
             cmd += ["--profile", self.args.profile]
 
         record: dict[str, Any] = {
@@ -149,24 +267,37 @@ class Collector:
             self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
             return None
 
-        env = os.environ.copy()
-        try:
-            proc = subprocess.run(
-                cmd, check=False, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=self.args.timeout, env=env,
-            )
-        except subprocess.TimeoutExpired:
-            record.update({"ok": False, "error": "timeout", "timeoutSeconds": self.args.timeout})
-            self._record_error(label, record)
-            return None
-        except FileNotFoundError:
-            record.update({"ok": False, "error": "aliyun CLI not found on PATH"})
-            self._record_error(label, record)
-            return None
+        proc = None
+        attempts = 0
+        for attempt in range(self.args.max_retries + 1):
+            attempts = attempt + 1
+            try:
+                proc = subprocess.run(
+                    cmd, check=False, text=True, capture_output=True,
+                    timeout=self.args.timeout, env=env,
+                )
+            except subprocess.TimeoutExpired:
+                if attempt < self.args.max_retries:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                record.update({"ok": False, "error": "timeout",
+                               "timeoutSeconds": self.args.timeout, "attempts": attempts})
+                self._record_error(label, record)
+                return None
+            except FileNotFoundError:
+                record.update({"ok": False, "error": "aliyun CLI not found on PATH"})
+                self._record_error(label, record)
+                return None
+            # Retry only transient, server-side conditions (safe: read-only).
+            if proc.returncode != 0 and RETRYABLE_RE.search(proc.stderr or "") \
+                    and attempt < self.args.max_retries:
+                time.sleep(min(2 ** attempt, 8))
+                continue
+            break
 
         record["returncode"] = proc.returncode
-        record["stderr"] = (proc.stderr or "").strip()[:4000]
+        record["attempts"] = attempts
+        record["stderr"] = self._scrub_secrets((proc.stderr or "").strip()[:4000])
         record["ok"] = proc.returncode == 0
 
         data: Any = {}
@@ -174,15 +305,32 @@ class Collector:
             try:
                 data = json.loads(proc.stdout)
             except json.JSONDecodeError:
-                data = {"rawStdout": proc.stdout[:20000]}
-        record["data"] = data
+                data = {} if sensitive else {"rawStdout": self._scrub_secrets(proc.stdout[:20000])}
+        # Never persist credential material (AssumeRole returns a temp secret/token).
+        record["data"] = "<redacted: credential material>" if sensitive else data
 
         self.commands.append({"label": label, "cmd": cmd, "region": region,
                               "returncode": proc.returncode, "ok": record["ok"]})
         if not record["ok"]:
             self.errors.append({k: record[k] for k in ("label", "product", "action", "region", "stderr")})
+            # A permission-blocked read = "we couldn't see this" = coverage gap.
+            if PERMISSION_DENIED_RE.search(record["stderr"]):
+                scope = self._scope or "(management)"
+                self._perm_denied[scope] = self._perm_denied.get(scope, 0) + 1
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
         return data
+
+    def _scrub_secrets(self, text: str) -> str:
+        """Defense-in-depth: redact the EXACT active assumed-session secret/token
+        from any text before it is persisted. Exact-match only, so legitimate
+        evidence (e.g. an LTAI AccessKey *ID* we are assessing) is never touched.
+        Long-term AccessKey *secrets* never reach this collector at all."""
+        if not text or not self._cred_env:
+            return text
+        for value in self._cred_env.values():
+            if value and len(value) >= 8:
+                text = text.replace(value, "<redacted-credential>")
+        return text
 
     def _record_error(self, label: str, record: dict[str, Any]) -> None:
         self.commands.append({"label": label, "cmd": record["cmd"], "region": record.get("region"),
@@ -190,34 +338,119 @@ class Collector:
         self.errors.append({"label": label, "error": record.get("error"), "cmd": record["cmd"]})
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
 
+    # ----- pagination -----------------------------------------------------
+    def run_step(self, step: dict[str, Any], region: str | None = None) -> Any:
+        """Run one registry step. Paginated when the step declares ``items``."""
+        label = step["label"] + (f"/{region}" if region else "")
+        if "items" not in step:
+            return self.run_aliyun(label, step["product"], step["action"],
+                                   step.get("params"), region=region)
+        return self._collect_list(label, step["product"], step["action"],
+                                  step.get("params"), step["items"], region=region)
+
+    def _collect_list(self, label: str, product: str, action: str,
+                      params: dict[str, Any] | None, items_path: tuple[str, ...],
+                      region: str | None = None) -> list[Any]:
+        """Page through a read-only list call (PageNumber / Marker / NextToken)
+        and merge every item, so a resource on page N is never missed. Each page
+        is saved as ``<label>.pNN``; the merged result is saved under ``<label>``
+        with a coverageComplete flag. Bounded by ``--max-pages``."""
+        params = dict(params or {})
+        if self.args.dry_run:
+            self.run_aliyun(label, product, action, params, region=region)
+            self.commands.append({"note": f"paginated: {label} follows PageNumber/Marker/NextToken "
+                                          f"until exhausted (bounded by --max-pages={self.args.max_pages})"})
+            return []
+
+        merged: list[Any] = []
+        pages = 0
+        complete = True
+        reason = ""
+        while True:
+            page_label = label if pages == 0 else f"{label}.p{pages + 1}"
+            data = self.run_aliyun(page_label, product, action, params, region=region)
+            pages += 1
+            if not isinstance(data, dict):
+                if pages == 1:
+                    return []  # first call failed; run_aliyun already recorded the error
+                complete, reason = False, "page-error"
+                break
+            chunk = _dig(data, *items_path)
+            if isinstance(chunk, list):
+                merged.extend(chunk)
+            next_params = _next_page_params(data, params)
+            if next_params is None:
+                break  # natural end of list = complete coverage
+            if pages >= self.args.max_pages:
+                complete, reason = False, "page-limit"
+                break
+            params = next_params
+
+        if not complete:
+            self.coverage_gaps.append({
+                "label": label, "region": region, "reason": reason,
+                "pagesFetched": pages, "itemsSoFar": len(merged),
+                "detail": (f"stopped at --max-pages={self.args.max_pages}; more pages remained"
+                           if reason == "page-limit"
+                           else "a page call failed mid-pagination; the list may be incomplete"),
+            })
+        # Only write an aggregate when we actually paged (>1); a single page is
+        # already complete and run_aliyun's per-call raw (with .data) suffices,
+        # which also preserves the error record on a first-page failure.
+        if pages > 1:
+            self.save(str(self.raw_path_for(label).relative_to(self.out)), {
+                "label": label, "product": product, "action": action, "region": region,
+                "aggregated": True, "pages": pages, "coverageComplete": complete,
+                "itemCount": len(merged), "data": _rebuild_nested(items_path, merged),
+            })
+        return merged
+
     # ----- collection flow ------------------------------------------------
     def collect(self) -> None:
         self._validate_registry()
         self._capture_cli_meta()
+        self._resolve_regions()
+        self._check_partition_regions()
 
-        for step in GLOBAL_STEPS:
-            self.run_aliyun(step["label"], step["product"], step["action"], step.get("params"))
-
-        if self.args.include_rd_members:
+        # Resource-Directory-wide structure (management/delegated account only).
+        for step in ORG_GLOBAL_STEPS:
+            self.run_step(step)
+        if self.args.include_rd_members or self.args.rd_assess_members:
             for step in RD_MEMBER_STEPS:
-                self.run_aliyun(step["label"], step["product"], step["action"], step.get("params"))
+                self.run_step(step)
         self._expand_resource_directory()
+        self._expand_control_policy_attachments()
 
-        # per-user RAM detail (bounded). Only when we actually have data.
+        # Posture of the account we are authenticated as (management/delegated).
+        self._collect_account_scope(is_management=True)
+
+        # Posture of every member account via AssumeRole (multi-account).
+        if self.args.rd_assess_members:
+            self._collect_members()
+
+        self._finalize()
+
+    def _collect_account_scope(self, is_management: bool) -> None:
+        """Collect identity + RAM + regional posture for the CURRENT scope
+        (management account, or a member account when self._cred_env is set)."""
+        for step in ACCOUNT_GLOBAL_STEPS:
+            self.run_step(step)
+
         if not self.args.dry_run:
             self._expand_ram_users()
-        elif self.args.include_ram_user_detail:
+        elif self.args.include_ram_user_detail and is_management:
             self.commands.append({"note": "dynamic: per-user ListAccessKeys/ListPoliciesForUser "
-                                          "(depends on ram/users result, bounded by --max-ram-users)"})
+                                          "(per account, bounded by --max-ram-users)"})
 
+        if not self.args.regions and is_management:
+            self._warn_no_regions()
         for region in self.args.regions:
             for step in REGIONAL_STEPS:
-                data = self.run_aliyun(step["label"] + f"/{region}", step["product"],
-                                       step["action"], step.get("params"), region=region)
+                data = self.run_step(step, region=region)
                 if (step["product"], step["action"]) == ("ecs", "DescribeSecurityGroups"):
                     if not self.args.dry_run:
                         self._expand_security_groups(region, data)
-                    else:
+                    elif is_management:
                         self.commands.append({"note": f"dynamic: DescribeSecurityGroupAttribute per SG in {region} "
                                                       f"(bounded by --max-sg-attributes)"})
 
@@ -225,10 +458,154 @@ class Collector:
         if self.args.regions:
             self.run_aliyun("actiontrail/trails", "actiontrail", "DescribeTrails", region=self.args.regions[0])
 
-        if self.args.include_oss:
+        # OSS via ossutil uses its own credential config and cannot ride the
+        # assumed-role env, so per-member OSS is collected only for the account
+        # the operator is configured for (management).
+        if self.args.include_oss and self._cred_env is None:
             self._collect_oss()
+        elif self.args.include_oss and self._cred_env is not None:
+            self.coverage_gaps.append({
+                "label": f"{self._scope}/oss", "reason": "member-oss-skipped",
+                "detail": "OSS(ossutil) は assumed-role の env 認証に非対応のため当該メンバーでは未収集。"
+                          "当該アカウントの認証で ossutil を別途実行すること。",
+            })
 
-        self._finalize()
+    def _collect_members(self) -> None:
+        """AssumeRole into each RD member and collect its posture under
+        raw/accounts/<uid>/. A member we cannot assess is a coverage gap, never
+        silently 'clean'. The assumed identity is verified to prevent
+        misattributing data to the wrong account."""
+        if self.args.dry_run:
+            self.commands.append({
+                "note": f"dynamic: per-member AssumeRole into role '{self.args.assume_role_name}', then "
+                        f"read-only collection under raw/accounts/<uid>/ "
+                        f"(bounded by --max-rd-accounts={self.args.max_rd_accounts})"})
+            return
+
+        rd = self._load_raw("resourcedirectory/get")
+        master = None
+        if isinstance(rd, dict):
+            master = rd.get("MasterAccountId") or _dig(rd, "ResourceDirectory", "MasterAccountId")
+        master = str(master) if master else None
+        ident = self._load_raw("identity/caller-identity")
+        current = str(ident.get("AccountId")) if isinstance(ident, dict) else None
+        accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+        if not accounts:
+            self.coverage_gaps.append({
+                "label": "accounts", "reason": "no-member-list",
+                "detail": "ListAccounts が空/未取得。--rd-assess-members には管理/委任アカウントの権限が必要。"})
+            return
+
+        members = [a for a in accounts if isinstance(a, dict)
+                   and str(a.get("AccountId")) not in {master, current}]
+        assessed = failed = skipped = 0
+        for acct in members[: self.args.max_rd_accounts]:
+            uid = str(acct.get("AccountId") or "")
+            if not is_safe_identifier(uid):
+                continue
+            status = acct.get("Status")
+            if status not in (None, "", "CreateSuccess", "PromoteSuccess"):
+                self.accounts.append({"accountId": uid, "result": "skipped", "status": status})
+                skipped += 1
+                continue
+
+            creds = self._assume_role(uid, self.args.assume_role_name)
+            if not creds:
+                self.accounts.append({"accountId": uid, "result": "assume-failed",
+                                      "role": self.args.assume_role_name})
+                self.coverage_gaps.append({
+                    "label": f"accounts/{uid}", "reason": "assume-failed",
+                    "detail": f"AssumeRole '{self.args.assume_role_name}' 失敗。未評価=「問題なし」ではない。"
+                              "読み取り用ロールを当該アカウントに展開して再実行する。"})
+                failed += 1
+                continue
+
+            self._scope = f"accounts/{uid}"
+            self._cred_env = creds
+            try:
+                got = self.run_aliyun("identity/caller-identity", "sts", "GetCallerIdentity")
+                got_uid = str(got.get("AccountId")) if isinstance(got, dict) else None
+                if got_uid != uid:
+                    self.accounts.append({"accountId": uid, "result": "identity-mismatch", "got": got_uid})
+                    self.coverage_gaps.append({
+                        "label": f"accounts/{uid}", "reason": "identity-mismatch",
+                        "detail": f"assumed session が AccountId={got_uid!r}(期待 {uid})に解決。env-credential が "
+                                  "有効でない可能性。データ誤帰属を防ぐためスキップ。"})
+                    failed += 1
+                    continue
+                self._collect_account_scope(is_management=False)
+                self.accounts.append({"accountId": uid, "result": "assessed",
+                                      "displayName": acct.get("DisplayName")})
+                assessed += 1
+            except Exception as exc:  # noqa: BLE001 - one member must never abort the whole RD scan
+                self.accounts.append({"accountId": uid, "result": "error", "error": str(exc)[:200]})
+                self.coverage_gaps.append({"label": f"accounts/{uid}", "reason": "collect-error",
+                                           "detail": f"unexpected error collecting member: {str(exc)[:200]}"})
+                failed += 1
+            finally:
+                self._scope = ""
+                self._cred_env = None
+
+        if len(members) > self.args.max_rd_accounts:
+            self.coverage_gaps.append({
+                "label": "accounts", "reason": "account-limit",
+                "detail": f"{len(members)} members; first {self.args.max_rd_accounts} assessed "
+                          "(raise --max-rd-accounts)."})
+        self.commands.append({"note": f"members: {assessed} assessed / {failed} failed / {skipped} skipped "
+                                      f"of {len(members)}"})
+
+    def _assume_role(self, uid: str, role_name: str) -> dict[str, str] | None:
+        if not is_safe_identifier(role_name):
+            return None
+        role_arn = f"acs:ram::{uid}:role/{role_name}"
+        data = self.run_aliyun(f"accounts/{uid}/_assume", "sts", "AssumeRole",
+                               {"RoleArn": role_arn, "RoleSessionName": self.args.role_session_name},
+                               sensitive=True)
+        creds = data.get("Credentials") if isinstance(data, dict) else None
+        if not isinstance(creds, dict):
+            return None
+        kid, sec, tok = creds.get("AccessKeyId"), creds.get("AccessKeySecret"), creds.get("SecurityToken")
+        if not (kid and sec and tok):
+            return None
+        return {"ALIBABA_CLOUD_ACCESS_KEY_ID": str(kid),
+                "ALIBABA_CLOUD_ACCESS_KEY_SECRET": str(sec),
+                "ALIBABA_CLOUD_SECURITY_TOKEN": str(tok)}
+
+    def _resolve_regions(self) -> None:
+        """With --all-regions, discover enabled regions via a read-only call."""
+        if not self.args.all_regions or self.args.regions:
+            return
+        if self.args.dry_run:
+            self.commands.append({"note": "dynamic: DescribeRegions to enumerate all regions (--all-regions)"})
+            return
+        data = self.run_aliyun("meta/regions", "ecs", "DescribeRegions")
+        regions = [r.get("RegionId") for r in (_dig(data, "Regions", "Region") or [])
+                   if isinstance(r, dict) and r.get("RegionId")]
+        self.args.regions = [r for r in regions if REGION_RE.match(r)]
+        self.commands.append({"note": f"--all-regions resolved {len(self.args.regions)} regions"})
+
+    def _check_partition_regions(self) -> None:
+        """Soft advisory: cn-* regions belong to the China site, others to the
+        international site (cn-hongkong is on the international site). A mismatch
+        usually means a wrong --partition/profile and yields empty results that
+        must not be read as 'clean'."""
+        for region in self.args.regions:
+            china_site = region.startswith("cn-") and region != "cn-hongkong"
+            if self.args.partition == "china" and not china_site:
+                self.advisories.append(
+                    f"region {region} belongs to the international site but --partition=china")
+            elif self.args.partition == "international" and china_site:
+                self.advisories.append(
+                    f"region {region} is a China-mainland region but --partition=international "
+                    "(China and international are separate accounts/sites)")
+
+    def _warn_no_regions(self) -> None:
+        msg = ("no --regions given: ALL regional exposure checks (security groups, public IPs, "
+               "load balancers, RDS/Redis, KMS, Config rules) were SKIPPED. This evidence set does "
+               "NOT cover network exposure. Re-run with --regions or --all-regions.")
+        print(f"[WARNING] {msg}", file=sys.stderr)
+        self.coverage_gaps.append({"label": "regional/*", "reason": "no-regions", "detail": msg})
+        self.errors.append({"label": "coverage/regions", "error": msg})
 
     def _validate_registry(self) -> None:
         bad = [f"{s['product']} {s['action']}"
@@ -241,18 +618,39 @@ class Collector:
         if not self.args.include_ram_user_detail:
             return
         users = _dig(self._load_raw("ram/users"), "Users", "User") or []
+        if len(users) > self.args.max_ram_users:
+            self.coverage_gaps.append({
+                "label": "ram/users-detail", "reason": "ram-user-limit",
+                "detail": f"{len(users)} RAM users; per-user AK/policy detail fetched for first "
+                          f"{self.args.max_ram_users} only (raise --max-ram-users).",
+            })
         for user in users[: self.args.max_ram_users]:
             name = user.get("UserName") if isinstance(user, dict) else None
             if not name:
                 continue
+            if not is_safe_identifier(name):
+                self.errors.append({"label": "ram/users-detail", "error": f"skipped unsafe UserName: {name!r}"})
+                continue
             self.run_aliyun(f"ram/access-keys/{name}", "ram", "ListAccessKeys", {"UserName": name})
             self.run_aliyun(f"ram/policies-for-user/{name}", "ram", "ListPoliciesForUser", {"UserName": name})
 
-    def _expand_security_groups(self, region: str, data: Any) -> None:
-        groups = _dig(data, "SecurityGroups", "SecurityGroup") or []
+    def _expand_security_groups(self, region: str, groups: Any) -> None:
+        # `groups` is the merged security-group list returned by the paginator.
+        if not isinstance(groups, list):
+            groups = []
+        if len(groups) > self.args.max_sg_attributes:
+            self.coverage_gaps.append({
+                "label": "ecs/sg-attribute", "region": region, "reason": "sg-attr-limit",
+                "detail": f"{len(groups)} security groups in {region}; rules expanded for first "
+                          f"{self.args.max_sg_attributes} only (raise --max-sg-attributes). "
+                          "An open 0.0.0.0/0 rule on an un-expanded SG would be MISSED.",
+            })
         for group in groups[: self.args.max_sg_attributes]:
             sg_id = group.get("SecurityGroupId") if isinstance(group, dict) else None
             if not sg_id:
+                continue
+            if not is_safe_identifier(sg_id):
+                self.errors.append({"label": "ecs/sg-attribute", "error": f"skipped unsafe SecurityGroupId: {sg_id!r}"})
                 continue
             self.run_aliyun(f"ecs/sg-attribute/{region}/{sg_id}", "ecs",
                             "DescribeSecurityGroupAttribute",
@@ -262,8 +660,7 @@ class Collector:
         if self.args.dry_run or shutil.which("aliyun") is None:
             return
         try:
-            proc = subprocess.run(["aliyun", "version"], text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=15)
+            proc = subprocess.run(["aliyun", "version"], text=True, capture_output=True, timeout=15)
             self.cli_version = (proc.stdout or proc.stderr or "").strip()[:200] or None
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             self.cli_version = None
@@ -287,9 +684,10 @@ class Collector:
         count = 0
         while queue and count < self.args.max_folders:
             parent = queue.pop(0)
-            if parent in seen:
+            if parent in seen or not is_safe_identifier(parent):
                 continue
             seen.add(parent)
+            self._cp_targets.append(parent)  # root + every folder = a Control Policy target
             count += 1
             data = self.run_aliyun(f"resourcedirectory/folders/{parent}", "resourcemanager",
                                    "ListFoldersForParent", {"ParentFolderId": parent})
@@ -297,6 +695,32 @@ class Collector:
                 fid = fd.get("FolderId") if isinstance(fd, dict) else None
                 if fid:
                     queue.append(fid)
+
+    def _expand_control_policy_attachments(self) -> None:
+        """For every folder and account, list which Control Policies are attached
+        — the evidence needed to judge whether members are actually guarded
+        (Control Policy is inherited down the folder tree)."""
+        if not (self.args.include_rd_members or self.args.rd_assess_members):
+            return
+        if self.args.dry_run:
+            self.commands.append({"note": "dynamic: ListControlPolicyAttachmentsForTarget per folder/account "
+                                          f"(bounded by --max-cp-targets={self.args.max_cp_targets})"})
+            return
+        accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+        account_ids = [str(a.get("AccountId")) for a in accounts
+                       if isinstance(a, dict) and a.get("AccountId")]
+        targets = list(dict.fromkeys(self._cp_targets + account_ids))  # de-dup, keep order
+        if len(targets) > self.args.max_cp_targets:
+            self.coverage_gaps.append({
+                "label": "control-policy/attachments", "reason": "cp-target-limit",
+                "detail": f"{len(targets)} folders/accounts; attachments fetched for first "
+                          f"{self.args.max_cp_targets} (raise --max-cp-targets).",
+            })
+        for target in targets[: self.args.max_cp_targets]:
+            if not is_safe_identifier(target):
+                continue
+            self.run_aliyun(f"control-policy/attachments/{target}", "resourcemanager",
+                            "ListControlPolicyAttachmentsForTarget", {"TargetId": target})
 
     def _load_raw(self, label: str) -> Any:
         path = self.raw_path_for(label)
@@ -326,6 +750,12 @@ class Collector:
         note["status"] = "collected"
         self.save("raw/oss/_plan.json", note)
         buckets = re.findall(r"oss://([^\s/]+)", listing or "")
+        if len(buckets) > self.args.max_oss_buckets:
+            self.coverage_gaps.append({
+                "label": "oss/buckets", "reason": "bucket-limit",
+                "detail": f"{len(buckets)} buckets found; only first {self.args.max_oss_buckets} "
+                          "inspected (raise --max-oss-buckets). A public bucket may be unexamined.",
+            })
         for bucket in buckets[: self.args.max_oss_buckets]:
             self._run_ossutil(f"oss/stat/{bucket}", ["stat", f"oss://{bucket}"])
             if self.args.include_oss_acl:
@@ -339,8 +769,8 @@ class Collector:
         record: dict[str, Any] = {"label": label, "cmd": cmd,
                                   "started": dt.datetime.now(dt.timezone.utc).isoformat()}
         try:
-            proc = subprocess.run(cmd, check=False, text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=self.args.timeout)
+            proc = subprocess.run(cmd, check=False, text=True, capture_output=True,
+                                  timeout=self.args.timeout)
         except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
             record.update({"ok": False, "error": str(exc)})
             self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
@@ -355,27 +785,94 @@ class Collector:
 
     # ----- finalize -------------------------------------------------------
     def _finalize(self) -> None:
+        # Self-describe which account was actually assessed (prevents the
+        # "assessed the wrong account" mistake) and flag a root principal.
+        identity = self._load_raw("identity/caller-identity")
+        account_id = identity.get("AccountId") if isinstance(identity, dict) else None
+        arn = identity.get("Arn") if isinstance(identity, dict) else None
+        if isinstance(arn, str) and re.search(r":root\b|:root$", arn):
+            self.advisories.append(
+                "caller principal appears to be ROOT (主账号). Use a read-only RAM user/role or STS, not root.")
+        # One coverage gap per scope with permission-denied reads (so coverageComplete
+        # cannot say 'complete' while reads were blocked, without flooding the list).
+        for scope, count in sorted(self._perm_denied.items()):
+            self.coverage_gaps.append({
+                "label": f"{scope}/permissions", "reason": "permission-denied", "scope": scope,
+                "deniedReads": count,
+                "detail": f"{count} read(s) in {scope} were permission-denied (Forbidden/NoPermission). "
+                          "That scope is partly UNASSESSED — treat as EVIDENCE-*, grant read access and re-run.",
+            })
         self.save("manifest.json", {
             "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "toolVersion": __version__,
             "partition": self.args.partition,
             "regions": self.args.regions,
             "profile": self.args.profile,
+            "assessedAccountId": account_id,
+            "assessedArn": arn,
+            "multiAccount": bool(self.args.rd_assess_members),
+            "assumeRoleName": self.args.assume_role_name if self.args.rd_assess_members else None,
+            "memberAccountsAssessed": sum(1 for a in self.accounts if a.get("result") == "assessed"),
+            "memberAccounts": self.accounts,
             "cliVersion": self.cli_version,
             "dryRun": self.args.dry_run,
-            "coverageNote": "List calls fetch a single bounded page (PageSize<=100 / MaxResults<=100). "
-                            "Large estates may be truncated. Paginate, or cross-check with Cloud Config / "
-                            "Resource Center, and record any gaps as EVIDENCE-* findings.",
+            "advisories": self.advisories,
+            "coverageNote": "List calls are paginated (PageNumber/Marker/NextToken) up to --max-pages "
+                            f"(={self.args.max_pages}). Any list that hit that bound, or scopes skipped "
+                            "for lack of regions/permissions, is in coverageGaps below — treat those as "
+                            "EVIDENCE-* findings (NOT 'clean'). Cross-check large estates with Cloud "
+                            "Config / Resource Center.",
+            "coverageComplete": not self.coverage_gaps,
+            "coverageGaps": self.coverage_gaps,
             "commandCount": len(self.commands),
             "commands": self.commands,
         })
         self.save("errors.json", self.errors)
+
+        # Account index: a clean collector→report bridge. Maps directly onto the
+        # report's `coverage` block and tells the assessment which raw/ subtree
+        # belongs to which account (so every finding can be tagged with account).
+        if self.args.rd_assess_members:
+            members = self.accounts
+            assessed = sum(1 for a in members if a.get("result") == "assessed")
+            all_accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+            in_directory = len(all_accounts) if all_accounts else None
+            unassessed = [a for a in members if a.get("result") != "assessed"]
+            self.save("accounts-index.json", {
+                "assessedAccountId": account_id,
+                "managementRawPath": "raw/ (root)",
+                "accountsInDirectory": in_directory,
+                "managementAssessed": True,
+                "memberAssessedCount": assessed,
+                "members": members,
+                "rawLayout": "raw/accounts/<uid>/ per member; management account at raw/ root",
+                "reportCoverageHint": {
+                    "accountsTotal": in_directory,
+                    "accountsAssessed": (1 + assessed) if account_id else assessed,
+                    "unassessedAccounts": [a.get("accountId") for a in unassessed],
+                    "note": "findings.json の coverage に転記。各 finding に account を付ける。",
+                },
+            })
+
+        # Human-visible coverage flag at the top of README.txt.
+        gap_line = ("COVERAGE: COMPLETE (no truncation/skip detected).\n" if not self.coverage_gaps
+                    else f"COVERAGE: {len(self.coverage_gaps)} GAP(S) — see manifest.json coverageGaps; "
+                         "do NOT read missing data as 'no problem'.\n")
+        ma_line = ""
+        if self.args.rd_assess_members:
+            n = sum(1 for a in self.accounts if a.get("result") == "assessed")
+            ma_line = (f"MULTI-ACCOUNT: {n} member account(s) assessed via AssumeRole "
+                       f"'{self.args.assume_role_name}' under raw/accounts/<uid>/. "
+                       "Members not assessed are in coverageGaps (NOT 'clean').\n")
         readme = (
             "Alibaba Cloud read-only evidence collection.\n"
-            "All calls are Describe/List/Get/Query/Head only. No resource was modified.\n"
-            "SENSITIVE: raw/ may contain account UID, RAM names, IPs, resource IDs.\n"
+            "All calls are Describe/List/Get/Query/Head only (+ AssumeRole for cross-account). "
+            "No resource was modified.\n"
+            "SENSITIVE: raw/ may contain account UID, RAM names, IPs, resource IDs. "
+            "Temp credentials from AssumeRole are NOT written to disk.\n"
             "Mask these before any external/public sharing.\n"
             "Block Public Access (OSS) is NOT collected by ossutil; verify via OSS API.\n"
-            "COVERAGE: list results are a single bounded page (<=100); verify completeness for large accounts.\n"
+            + ma_line + gap_line
         )
         (self.out / "README.txt").write_text(readme, encoding="utf-8")
 
@@ -389,8 +886,54 @@ def _dig(data: Any, *keys: str) -> Any:
     return cur
 
 
+def _to_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value)
+    return None
+
+
+def _rebuild_nested(items_path: tuple[str, ...], merged: list[Any]) -> Any:
+    """Wrap a merged item list back into its original nested shape so existing
+    consumers (e.g. _dig(data, "SecurityGroups", "SecurityGroup")) keep working."""
+    node: Any = merged
+    for key in reversed(items_path):
+        node = {key: node}
+    return node
+
+
+def _next_page_params(data: dict[str, Any], params: dict[str, Any]) -> dict[str, Any] | None:
+    """Next-page params for the three Alibaba pagination styles, or None if the
+    list is exhausted. NextToken (ALB/NLB/Config/RM) > Marker/IsTruncated (RAM) >
+    PageNumber/PageSize/TotalCount (classic RPC)."""
+    token = data.get("NextToken")
+    if isinstance(token, str) and token:
+        nxt = dict(params)
+        nxt["NextToken"] = token
+        nxt.pop("PageNumber", None)
+        nxt.pop("Marker", None)
+        return nxt
+    if data.get("IsTruncated") and isinstance(data.get("Marker"), str) and data["Marker"]:
+        nxt = dict(params)
+        nxt["Marker"] = data["Marker"]
+        return nxt
+    total = _to_int(data.get("TotalCount"))
+    size = _to_int(data.get("PageSize")) or _to_int(params.get("PageSize"))
+    pnum = _to_int(data.get("PageNumber")) or _to_int(params.get("PageNumber")) or 1
+    if total is not None and size and pnum * size < total:
+        nxt = dict(params)
+        nxt["PageNumber"] = pnum + 1
+        nxt["PageSize"] = size
+        return nxt
+    return None
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Read-only Alibaba Cloud evidence collector.")
+    p.add_argument("--version", action="version", version=f"collect_evidence.py {__version__}")
     p.add_argument("--profile", help="aliyun CLI profile (read-only RAM principal).")
     p.add_argument("--partition", choices=["china", "international"], default="international")
     p.add_argument("--regions", default="",
@@ -406,10 +949,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Best-effort OSS inventory via ossutil (read-only).")
     p.add_argument("--include-oss-acl", action="store_true",
                    help="Also fetch per-bucket policy (implies --include-oss).")
+    p.add_argument("--all-regions", action="store_true",
+                   help="Discover enabled regions via DescribeRegions when --regions is omitted.")
+    p.add_argument("--rd-assess-members", action="store_true",
+                   help="Assess EVERY Resource Directory member account via AssumeRole "
+                        "(implies --include-rd-members). Needs management/delegated-admin creds.")
+    p.add_argument("--assume-role-name", default=DEFAULT_RD_ROLE,
+                   help=f"Cross-account role to assume in each member (default {DEFAULT_RD_ROLE}; "
+                        "prefer a dedicated read-only role).")
+    p.add_argument("--role-session-name", default="alicloud-assess",
+                   help="RoleSessionName for the AssumeRole audit trail.")
+    p.add_argument("--max-rd-accounts", type=int, default=200,
+                   help="Max member accounts to assess with --rd-assess-members.")
     p.add_argument("--max-ram-users", type=int, default=50)
     p.add_argument("--max-folders", type=int, default=100)
+    p.add_argument("--max-cp-targets", type=int, default=200,
+                   help="Max folders/accounts to fetch Control Policy attachments for.")
     p.add_argument("--max-sg-attributes", type=int, default=100)
     p.add_argument("--max-oss-buckets", type=int, default=100)
+    p.add_argument("--max-pages", type=int, default=20,
+                   help="Max pages to follow per list call (completeness vs. cost).")
+    p.add_argument("--max-retries", type=int, default=3,
+                   help="Retries for transient throttling/5xx (read-only, safe).")
     p.add_argument("--timeout", type=int, default=READ_TIMEOUT_SECONDS)
     args = p.parse_args(argv)
 
@@ -419,6 +980,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error(f"invalid region id: {region!r}")
     if args.include_oss_acl:
         args.include_oss = True
+    if args.rd_assess_members:
+        args.include_rd_members = True  # need the member list to iterate
+    if not is_safe_identifier(args.assume_role_name):
+        p.error(f"invalid --assume-role-name: {args.assume_role_name!r}")
+    if not is_safe_identifier(args.role_session_name):
+        p.error(f"invalid --role-session-name: {args.role_session_name!r}")
+    if args.max_pages < 1:
+        p.error("--max-pages must be >= 1")
+    if args.max_retries < 0:
+        p.error("--max-retries must be >= 0")
+    if args.max_rd_accounts < 1:
+        p.error("--max-rd-accounts must be >= 1")
+    if args.max_cp_targets < 1:
+        p.error("--max-cp-targets must be >= 1")
     return args
 
 
@@ -427,6 +1002,11 @@ def main(argv: list[str] | None = None) -> int:
     collector = Collector(args)
     collector.collect()
     where = collector.out
+    for advisory in collector.advisories:
+        print(f"[advisory] {advisory}", file=sys.stderr)
+    if collector.coverage_gaps:
+        print(f"[coverage] {len(collector.coverage_gaps)} gap(s) recorded — see manifest.json "
+              "coverageGaps; do NOT read missing data as 'no problem'.", file=sys.stderr)
     if args.dry_run:
         print(f"[dry-run] read-only command plan written to {where}")
     else:

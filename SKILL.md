@@ -51,11 +51,11 @@ HTMLレポートは各findingに**対応ステータス**と**コメント**を�
 ## 評価の流れ
 
 1. **境界を固定する** — 対象アカウント/RD、partition、対象region、scope、出力形式、公開/内部利用の別を確認する。
-2. **証跡を集める** — Artifact reviewなら該当ファイルを読む。live assessmentなら `scripts/collect_evidence.py`(まず `--dry-run`)または `references/evidence-commands.md` の読み取り専用コマンドを使う。失敗したAPIは「権限不足」「サービス未有効」「region違い」「partition違い」「CLI未対応」を分けて記録する。
+2. **証跡を集める** — Artifact reviewなら該当ファイルを読む。live assessmentなら `scripts/collect_evidence.py`(まず `--dry-run`)または `references/evidence-commands.md` の読み取り専用コマンドを使う。**Resource Directory全体を評価するなら `--rd-assess-members`**(管理/委任アカウントの読み取り認証で全メンバーをAssumeRoleし `raw/accounts/<uid>/` に横断収集)。各findingには `account` を付ける。失敗したAPIは「権限不足」「サービス未有効」「region違い」「partition違い」「CLI未対応」を分けて記録する。
 3. **あるべき設定を固定する** — 優先順位は、ユーザー/組織の明示要件・規制(等保2.0/PCI/ISO等)→ 既存IaC/設計 → Alibaba Cloud公式仕様 → Alibaba Cloud Well-Architected / CIS / セキュリティベストプラクティス → 運用成熟度。未確定ならfindingではなく `Assumption` か `EVIDENCE-*` にし、`Confidence` を下げる。
 4. **構造を描く** — RAM(root/ユーザー/AK/MFA/policy)、Resource Directory(folder/Control Policy/委任管理)、ネットワーク(VPC/安全组/EIP/LB)、データ(OSS/RDS/Redis/KMS)、監査(ActionTrail/SLS/Cloud Config)、検知(Security Center)。
-5. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。
-6. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を生成する。その後:
+5. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。**複数の弱点が連鎖する経路は `references/attack-paths.md`(複合リスク/toxic combination)で評価し、`relatedTo` で繋いで連鎖severityに引き上げる。**
+6. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を生成する。**マルチアカウントでは、各findingに `account` を付け、`evidence/accounts-index.json`(コレクタ出力)の `reportCoverageHint` から `coverage` ブロックを埋める**(未評価アカウントを先頭バナーに出して部分スキャンを完全と誤認させない)。その後:
 
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/render_report.py" findings.json -o alibaba-cloud-assessment-YYYYMMDD.html
@@ -96,15 +96,22 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
 python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
   --profile <ram-readonly-profile> --partition international \
   --regions ap-southeast-1,cn-hangzhou --out ./alicloud-evidence-YYYYMMDD
+
+# Resource Directory全体(全メンバーをAssumeRoleで横断評価)
+python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
+  --profile <mgmt-readonly-profile> --partition international --all-regions \
+  --rd-assess-members --assume-role-name <readonly-role> --out ./alicloud-evidence-YYYYMMDD
 ```
 
-`collect_evidence.py` は読み取り専用verb(`Describe*`/`List*`/`Get*`/`Query*`/`Head*`)以外を拒否する。大規模環境では `--include-rd-members` / `--include-oss-acl` / `--max-*` を必要時だけ使う。
+`collect_evidence.py` は読み取り専用verb(`Describe*`/`List*`/`Get*`/`Query*`/`Head*`)以外を拒否する。リスト系は3方式(PageNumber/Marker/NextToken)を自動でページングし全件マージする。大規模環境では `--include-rd-members` / `--include-oss-acl` / `--max-pages` / `--max-*` を、region未指定で全regionを見るなら `--all-regions` を使う。
+**収集後は必ず `manifest.json` の `coverageGaps`・`advisories`・`assessedAccountId`/`assessedArn` と `README.txt` の `COVERAGE:` 行を見る。** page-limit / sg-attr-limit / no-regions / 権限不足などの未取得範囲は「問題なし」と読み替えず、`EVIDENCE-*` finding にする(外部公開・rootアカウント・監査に関わるならMedium以上)。`advisories` は root主账号での実行や partition/region不一致を警告する。`assessedAccountId` で**意図したアカウントを評価したか**必ず確認する(別アカウントを評価していないか)。
 `render_report.py` は `findings.json` を入力に、外部依存ゼロの対話型HTMLを生成する(標準ライブラリのみ)。
 
 ## 参照ファイル
 
 - `references/assessment-model.md` — 3観点 × ドメインの評価軸と合格基準。China/Intlの差分。
 - `references/external-exposure.md` — 外部公開ベクタの総点検(最優先)。検知・あるべき状態・severity指針。
+- `references/attack-paths.md` — 複合リスク(toxic combination)/attack pathの評価とseverityエスカレーション。`relatedTo` の使い方。
 - `references/cost-optimization.md` — コスト最適化の検出・影響・検証・注意。
 - `references/evidence-commands.md` — 読み取り専用 `aliyun`/`ossutil` コマンド、preflight、エンドポイント、失敗時の読み解き。
 - `references/finding-taxonomy.md` — finding ID、severity、confidence、出力粒度、アンチパターン。

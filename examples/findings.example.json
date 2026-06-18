@@ -26,6 +26,12 @@
       "root AccessKey を削除し、用途を RAM ロール/STS に移行"
     ]
   },
+  "coverage": {
+    "accountsAssessed": 2,
+    "accountsTotal": 4,
+    "unassessedAccounts": ["778899", "990011"],
+    "notes": "メンバーアカウント2件は権限不足(AssumeRole不能)で未評価 (EVIDENCE-001)。読み取りロールを展開して再評価する。"
+  },
   "findings": [
     {
       "id": "EXPOSURE-001", "severity": "Critical", "pillar": "security", "domain": "external-exposure",

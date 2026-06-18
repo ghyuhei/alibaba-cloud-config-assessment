@@ -35,6 +35,18 @@
         "immediateActions": {"type": "array", "items": {"type": "string"}}
       }
     },
+    "coverage": {
+      "type": "object",
+      "description": "Assessment completeness (esp. multi-account). Surfaced as a banner so a partial scan never looks complete.",
+      "additionalProperties": true,
+      "properties": {
+        "accountsAssessed": {"type": "integer"},
+        "accountsTotal": {"type": "integer"},
+        "unassessedAccounts": {"type": "array", "items": {"type": "string"}},
+        "incomplete": {"type": "boolean"},
+        "notes": {"type": "string"}
+      }
+    },
     "findings": {
       "type": "array",
       "items": {

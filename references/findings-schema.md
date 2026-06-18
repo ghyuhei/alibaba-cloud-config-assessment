@@ -44,6 +44,20 @@
 
 > すべてプレーンテキストとして安全に描画される(HTMLは解釈しない)。Markdownの見出し記法等は使わず、素の文章+改行で書く。
 
+## coverage（任意, オブジェクト）— マルチアカウントの網羅性
+
+```jsonc
+{
+  "accountsAssessed": 2,                 // 評価できたアカウント数
+  "accountsTotal": 4,                    // 対象アカウント総数
+  "unassessedAccounts": ["778899", "990011"], // 未評価アカウント(UID/表示名。マスク対象)
+  "incomplete": true,                    // 任意。明示的に未完了とする
+  "notes": "メンバー2件が権限不足で未評価 (EVIDENCE-001)" // 任意
+}
+```
+
+`--rd-assess-members` の `manifest.json`(`memberAccounts[]` / `coverageGaps`)から埋める。**未評価があると、レポート先頭に警告バナーが出て「部分スキャンが完全に見える」事故を防ぐ**。`accountsAssessed < accountsTotal` か `unassessedAccounts` が非空か `incomplete:true` でバナー表示。
+
 ## findings（必須, 配列）
 
 各要素:

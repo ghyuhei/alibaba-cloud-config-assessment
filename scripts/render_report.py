@@ -180,6 +180,13 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(summary, dict):
         summary = {}
 
+    coverage = data.get("coverage")
+    if coverage is not None and not isinstance(coverage, dict):
+        warnings.append("'coverage' はオブジェクトである必要があります。無視します。")
+        coverage = None
+    if not isinstance(coverage, dict):
+        coverage = {}
+
     seen_ids: set[str] = set()
     norm_findings: list[dict[str, Any]] = []
     for idx, finding in enumerate(findings):
@@ -257,6 +264,7 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         "schemaVersion": data.get("schemaVersion", SCHEMA_VERSION),
         "report": report,
         "summary": summary,
+        "coverage": coverage,
         "findings": norm_findings,
     }
     return out, warnings
@@ -316,10 +324,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.title:
         data["report"]["title"] = args.title
     if args.mask:
-        masked_report = mask_data(data["report"])
-        masked_summary = mask_data(data["summary"])
-        masked_findings = mask_data(data["findings"])
-        data = {**data, "report": masked_report, "summary": masked_summary, "findings": masked_findings}
+        data = {**data,
+                "report": mask_data(data["report"]),
+                "summary": mask_data(data["summary"]),
+                "coverage": mask_data(data.get("coverage", {})),
+                "findings": mask_data(data["findings"])}
 
     out_path = pathlib.Path(args.output).expanduser() if args.output else src.with_suffix(".html")
     out_path.write_text(build_html(data, mask_default=args.mask), encoding="utf-8")
@@ -379,6 +388,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .banner{background:var(--exposure-bg);border:1px solid #efc8e6;border-left:5px solid var(--exposure);
     border-radius:10px;padding:12px 14px;margin:10px 0}
   .banner b{color:var(--exposure)}
+  .banner.cov{background:var(--med-bg);border-color:#f0d28a;border-left-color:var(--med)}
+  .banner.cov b{color:var(--med)}
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0}
   .panel h2{font-size:14px;margin:0 0 8px}
   .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -460,6 +471,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 </header>
 
 <div class="wrap">
+  <div id="coverageBanner"></div>
   <div id="exposureBanner"></div>
   <div class="tiles" id="tiles"></div>
   <div class="meta" id="pillarBar"></div>
@@ -640,6 +652,24 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(!el) return;
     if(el.scrollIntoView) el.scrollIntoView({behavior:"smooth",block:"start"});
     var head=el.children&&el.children[0]; if(head&&head.focus) head.focus();
+  }
+  function renderCoverage(){
+    var c=DATA.coverage||{}, host=$("coverageBanner"); host.textContent="";
+    var total=c.accountsTotal, assessed=c.accountsAssessed;
+    var unassessed=Array.isArray(c.unassessedAccounts)?c.unassessedAccounts:[];
+    var incomplete=(typeof total==="number"&&typeof assessed==="number"&&assessed<total)||unassessed.length>0||c.incomplete===true;
+    if(!incomplete && !c.notes) return;   // only show when there is something to caveat
+    var div=ce("div","banner cov");
+    var b=ce("b");
+    b.textContent=(typeof assessed==="number"&&typeof total==="number")
+      ? "評価カバレッジ: "+assessed+" / "+total+" アカウント" : "評価カバレッジに注意";
+    div.appendChild(b);
+    if(unassessed.length){ var s=ce("span");
+      setText(s," — 未評価 "+unassessed.length+"件: "+unassessed.map(function(x){return maskText(String(x));}).join(", ")); div.appendChild(s); }
+    if(c.notes){ var n=ce("div"); n.style.marginTop="6px"; setText(n,c.notes); div.appendChild(n); }
+    var w=ce("div"); w.style.marginTop="4px"; w.style.fontSize="12px";
+    w.textContent="未評価範囲は「問題なし」ではありません(EVIDENCE扱い)。"; div.appendChild(w);
+    host.appendChild(div);
   }
   function renderExposure(){
     var ex=exposureList(), b=$("exposureBanner"); b.textContent="";
@@ -849,7 +879,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(e.comment) md+="- **Comment**: "+maskText(e.comment)+"\n"; return md; }
 
   $("maskBtn").addEventListener("click",function(){ masking=!masking; this.textContent="公開用マスク: "+(masking?"ON":"OFF");
-    document.body.classList.toggle("maskon",masking); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
+    document.body.classList.toggle("maskon",masking); renderCoverage(); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
   $("expandBtn").addEventListener("click",function(){ collapsed=!collapsed; renderFindings(); });
   $("printBtn").addEventListener("click",function(){ window.print(); });
   $("exportCsv").addEventListener("click",exportCsv);
@@ -881,7 +911,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- init ---------------------------------------------------------------
   if(masking) document.body.classList.add("maskon");
   $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
-  renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
+  renderCoverage(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); buildFilters(); renderFindings();
   // Deep-link: open directly at a finding when the URL carries #f-<id>.
   if(location.hash){ var hel=document.getElementById(location.hash.slice(1)); if(hel&&hel.scrollIntoView) hel.scrollIntoView({block:"start"}); }
 })();

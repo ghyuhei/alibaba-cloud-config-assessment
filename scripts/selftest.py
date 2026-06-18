@@ -172,6 +172,19 @@ def test_render() -> None:
     acc_html = rr.build_html(rr.mask_data(acc), mask_default=True)
     check("account: UID masked in account-tagged report", "1234567890123456" not in acc_html and "9988776655443322" not in acc_html)
 
+    # Coverage banner: a partial multi-account scan must surface as a caveat.
+    check("coverage: renderer present", "function renderCoverage" in tmpl and 'id="coverageBanner"' in tmpl)
+    cov, wc = rr.normalize({"coverage": {"accountsAssessed": 2, "accountsTotal": 4,
+                                         "unassessedAccounts": ["1234567890123456"]},
+                            "findings": [{"id": "A", "severity": "High", "title": "t"}]})
+    check("coverage: passed through normalize", cov["coverage"]["accountsTotal"] == 4 and wc == [])
+    _, wcb = rr.normalize({"coverage": "oops", "findings": []})
+    check("coverage: non-object warns + ignored", any("coverage" in x for x in wcb))
+    cov_html = rr.build_html(rr.mask_data(cov), mask_default=True)
+    check("coverage: unassessed UID masked", "1234567890123456" not in cov_html)
+    check("coverage: rendered first (before exposure banner)",
+          cov_html.index('id="coverageBanner"') < cov_html.index('id="exposureBanner"'))
+
 
 # ---------------------------------------------------------------------------
 # mask parity: the in-browser maskText() must match Python mask_value() so the

@@ -21,6 +21,7 @@ python3 scripts/render_report.py examples/findings.example.json -o /tmp/r.html  
 
 - **変更には必ず selftest を追加/更新**する。マスク・ページング・検証・レポート構造はテストで固める。
 - `node` があれば selftest はマスクparityとレポートJSの構文(`node --check`)も検証する。無ければ自動スキップ(必須にはしない)。
+- `npm install jsdom` しておくと、selftest は**実DOMでレポートを実行**(読み込み+操作で例外ゼロ)まで検証する(`scripts/dom_test.js`)。jsdom が無ければ自動スキップ。CIは jsdom を入れて実行する。
 - ユーザー機微データ(`raw/`・`findings.json`・未マスクHTML/CSV)を**コミットしない**(`.gitignore` で除外済み)。`examples/` のプレースホルダのみ追跡する。
 
 ## コードスタイル

@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -375,9 +375,7 @@ class Collector:
                     return []  # first call failed; run_aliyun already recorded the error
                 complete, reason = False, "page-error"
                 break
-            chunk = _dig(data, *items_path)
-            if isinstance(chunk, list):
-                merged.extend(chunk)
+            merged.extend(_as_list(_dig(data, *items_path)))
             next_params = _next_page_params(data, params)
             if next_params is None:
                 break  # natural end of list = complete coverage
@@ -489,7 +487,7 @@ class Collector:
         master = str(master) if master else None
         ident = self._load_raw("identity/caller-identity")
         current = str(ident.get("AccountId")) if isinstance(ident, dict) else None
-        accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+        accounts = _as_list(_dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account"))
         if not accounts:
             self.coverage_gaps.append({
                 "label": "accounts", "reason": "no-member-list",
@@ -579,7 +577,7 @@ class Collector:
             self.commands.append({"note": "dynamic: DescribeRegions to enumerate all regions (--all-regions)"})
             return
         data = self.run_aliyun("meta/regions", "ecs", "DescribeRegions")
-        regions = [r.get("RegionId") for r in (_dig(data, "Regions", "Region") or [])
+        regions = [r.get("RegionId") for r in _as_list(_dig(data, "Regions", "Region"))
                    if isinstance(r, dict) and r.get("RegionId")]
         self.args.regions = [r for r in regions if REGION_RE.match(r)]
         self.commands.append({"note": f"--all-regions resolved {len(self.args.regions)} regions"})
@@ -617,7 +615,7 @@ class Collector:
     def _expand_ram_users(self) -> None:
         if not self.args.include_ram_user_detail:
             return
-        users = _dig(self._load_raw("ram/users"), "Users", "User") or []
+        users = _as_list(_dig(self._load_raw("ram/users"), "Users", "User"))
         if len(users) > self.args.max_ram_users:
             self.coverage_gaps.append({
                 "label": "ram/users-detail", "reason": "ram-user-limit",
@@ -691,7 +689,7 @@ class Collector:
             count += 1
             data = self.run_aliyun(f"resourcedirectory/folders/{parent}", "resourcemanager",
                                    "ListFoldersForParent", {"ParentFolderId": parent})
-            for fd in (_dig(data, "Folders", "Folder") or []):
+            for fd in _as_list(_dig(data, "Folders", "Folder")):
                 fid = fd.get("FolderId") if isinstance(fd, dict) else None
                 if fid:
                     queue.append(fid)
@@ -706,7 +704,7 @@ class Collector:
             self.commands.append({"note": "dynamic: ListControlPolicyAttachmentsForTarget per folder/account "
                                           f"(bounded by --max-cp-targets={self.args.max_cp_targets})"})
             return
-        accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+        accounts = _as_list(_dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account"))
         account_ids = [str(a.get("AccountId")) for a in accounts
                        if isinstance(a, dict) and a.get("AccountId")]
         targets = list(dict.fromkeys(self._cp_targets + account_ids))  # de-dup, keep order
@@ -835,7 +833,7 @@ class Collector:
         if self.args.rd_assess_members:
             members = self.accounts
             assessed = sum(1 for a in members if a.get("result") == "assessed")
-            all_accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+            all_accounts = _as_list(_dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account"))
             in_directory = len(all_accounts) if all_accounts else None
             unassessed = [a for a in members if a.get("result") != "assessed"]
             self.save("accounts-index.json", {
@@ -884,6 +882,18 @@ def _dig(data: Any, *keys: str) -> Any:
             return None
         cur = cur[key]
     return cur
+
+
+def _as_list(value: Any) -> list[Any]:
+    """Normalize a list-shaped field. Alibaba list APIs usually return an array,
+    but some return a single item as a BARE OBJECT — slicing/iterating that as a
+    list would crash or silently drop the item. dict -> [dict]; list -> list;
+    anything else -> []."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    return []
 
 
 def _to_int(value: Any) -> int | None:

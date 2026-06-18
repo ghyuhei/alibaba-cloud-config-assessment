@@ -3,6 +3,15 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.2.1] - 2026-06-19
+
+### Fixed
+- **潜在クラッシュ修正**: Alibaba のリスト系APIが単一要素を**配列ではなく素のオブジェクト**で返す場合、`_dig(...) or []` をリストとしてスライス/反復していたため、`_expand_ram_users` で `dict[:n]` が `TypeError` でクラッシュ、folder/メンバー/安全组などでは単一要素を**取りこぼし**ていた。`_as_list()`(dict→[dict] / list→list / その他→[])を全7箇所(ページャ統合・RAMユーザー・folder再帰・RDメンバー・Control Policy対象・region探索・accounts-index)に適用。
+
+### Added (test/quality)
+- **実DOMスモークテスト**(`scripts/dom_test.js`, jsdom): レンダリング済みレポートを実DOMで実行し、**読み込み時＋全操作(フィルタ/マスク/ステータス変更等)で例外ゼロ**を検証。selftest は jsdom があれば自動実行、無ければスキップ。CIは jsdom を導入して実行。
+- 自己テスト 193 → 201。
+
 ## [1.2.0] - 2026-06-19
 
 Resource Directory（マルチアカウント）を一級市民に。`schemaVersion` は `1.0` のまま後方互換（`account` は任意フィールド追加）。

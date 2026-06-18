@@ -804,6 +804,32 @@ class Collector:
             "commands": self.commands,
         })
         self.save("errors.json", self.errors)
+
+        # Account index: a clean collector→report bridge. Maps directly onto the
+        # report's `coverage` block and tells the assessment which raw/ subtree
+        # belongs to which account (so every finding can be tagged with account).
+        if self.args.rd_assess_members:
+            members = self.accounts
+            assessed = sum(1 for a in members if a.get("result") == "assessed")
+            all_accounts = _dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account") or []
+            in_directory = len(all_accounts) if all_accounts else None
+            unassessed = [a for a in members if a.get("result") != "assessed"]
+            self.save("accounts-index.json", {
+                "assessedAccountId": account_id,
+                "managementRawPath": "raw/ (root)",
+                "accountsInDirectory": in_directory,
+                "managementAssessed": True,
+                "memberAssessedCount": assessed,
+                "members": members,
+                "rawLayout": "raw/accounts/<uid>/ per member; management account at raw/ root",
+                "reportCoverageHint": {
+                    "accountsTotal": in_directory,
+                    "accountsAssessed": (1 + assessed) if account_id else assessed,
+                    "unassessedAccounts": [a.get("accountId") for a in unassessed],
+                    "note": "findings.json の coverage に転記。各 finding に account を付ける。",
+                },
+            })
+
         # Human-visible coverage flag at the top of README.txt.
         gap_line = ("COVERAGE: COMPLETE (no truncation/skip detected).\n" if not self.coverage_gaps
                     else f"COVERAGE: {len(self.coverage_gaps)} GAP(S) — see manifest.json coverageGaps; "

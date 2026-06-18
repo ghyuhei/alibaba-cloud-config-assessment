@@ -549,6 +549,22 @@ def test_multi_account() -> None:
     colN._collect_members()
     check("master (nested MasterAccountId) excluded from member sweep", colN.accounts == [])
 
+    # ----- G) accounts-index.json bridges collector -> report coverage -----
+    tmpI = tempfile.mkdtemp(prefix="ali-idx-")
+    colI = ce.Collector(ce.parse_args(["--out", tmpI, "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    colI.save("raw/identity/caller-identity.json", {"data": {"AccountId": "1000"}})
+    colI.save("raw/resourcedirectory/accounts.json", {"data": {"Accounts": {"Account": [
+        {"AccountId": "1000"}, {"AccountId": "2001"}, {"AccountId": "2002"}, {"AccountId": "2003"}]}}})
+    colI.accounts = [{"accountId": "2001", "result": "assessed"},
+                     {"accountId": "2002", "result": "assume-failed"},
+                     {"accountId": "2003", "result": "identity-mismatch"}]
+    colI._finalize()
+    idx = json.loads((pathlib.Path(tmpI) / "accounts-index.json").read_text(encoding="utf-8"))
+    hint = idx["reportCoverageHint"]
+    check("index: accountsTotal from directory", hint["accountsTotal"] == 4)
+    check("index: assessed = management + assessed members", hint["accountsAssessed"] == 2)
+    check("index: unassessed members listed", set(hint["unassessedAccounts"]) == {"2002", "2003"})
+
 
 def test_deploy_templates() -> None:
     tp = json.loads((ROOT / "deploy" / "trust-policy.json").read_text(encoding="utf-8"))

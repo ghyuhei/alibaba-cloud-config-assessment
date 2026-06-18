@@ -55,7 +55,7 @@ HTMLレポートは各findingに**対応ステータス**と**コメント**を�
 3. **あるべき設定を固定する** — 優先順位は、ユーザー/組織の明示要件・規制(等保2.0/PCI/ISO等)→ 既存IaC/設計 → Alibaba Cloud公式仕様 → Alibaba Cloud Well-Architected / CIS / セキュリティベストプラクティス → 運用成熟度。未確定ならfindingではなく `Assumption` か `EVIDENCE-*` にし、`Confidence` を下げる。
 4. **構造を描く** — RAM(root/ユーザー/AK/MFA/policy)、Resource Directory(folder/Control Policy/委任管理)、ネットワーク(VPC/安全组/EIP/LB)、データ(OSS/RDS/Redis/KMS)、監査(ActionTrail/SLS/Cloud Config)、検知(Security Center)。
 5. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。**複数の弱点が連鎖する経路は `references/attack-paths.md`(複合リスク/toxic combination)で評価し、`relatedTo` で繋いで連鎖severityに引き上げる。**
-6. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を生成する。その後:
+6. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を生成する。**マルチアカウントでは、各findingに `account` を付け、`evidence/accounts-index.json`(コレクタ出力)の `reportCoverageHint` から `coverage` ブロックを埋める**(未評価アカウントを先頭バナーに出して部分スキャンを完全と誤認させない)。その後:
 
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/render_report.py" findings.json -o alibaba-cloud-assessment-YYYYMMDD.html

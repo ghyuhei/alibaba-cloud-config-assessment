@@ -128,6 +128,8 @@ python3 "$SKILL/scripts/collect_evidence.py" \
 
 **必要なRBAC**: 管理アカウントまたは委任管理アカウントの**読み取り権限** + 各メンバーに assume できる**読み取り専用ロール**。RD内で**作成**したアカウントには既定で `ResourceDirectoryAccountAccessRole`(管理アカウントから assume 可、ただしAdministratorAccess)が存在するが、**評価には最小権限の読み取り専用ロールを各アカウントへ展開し `--assume-role-name` で指定することを推奨**する。**招待**で参加したアカウントには既定ロールが無いため、読み取りロールの用意が必要。
 
+その読み取りロールは [`deploy/`](deploy/) に用意してある(Terraform / 信頼ポリシーJSON + 展開手順)。各メンバーに適用すれば、評価専用の最小権限ロールがワンステップで整う。
+
 レポート側では各findingに `account` を付ければ、アカウントのタグ・絞り込み・件数集計ができる(「HTMLレポートの使い方」参照)。
 
 ---
@@ -195,9 +197,13 @@ alibaba-cloud-config-assessment/
 │   ├── report-template.md       # 日本語ナラティブ・テンプレートとマスキング規則
 │   └── source-map.md            # 公式ドキュメントのアンカー
 ├── scripts/
-│   ├── collect_evidence.py      # 読み取り専用証跡コレクタ(--dry-run対応)
+│   ├── collect_evidence.py      # 読み取り専用証跡コレクタ(--dry-run/マルチアカウント対応)
 │   ├── render_report.py         # findings.json → 対話型HTML(標準ライブラリのみ)
 │   └── selftest.py              # オフライン自己テスト
+├── deploy/                      # クロスアカウント読み取りロール(Terraform/JSON + 手順)
+│   ├── assessment-role.tf
+│   ├── trust-policy.json
+│   └── README.md
 └── examples/
     └── findings.example.json    # サンプル(レンダラの動作確認用)
 ```

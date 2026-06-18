@@ -550,12 +550,27 @@ def test_multi_account() -> None:
     check("master (nested MasterAccountId) excluded from member sweep", colN.accounts == [])
 
 
+def test_deploy_templates() -> None:
+    tp = json.loads((ROOT / "deploy" / "trust-policy.json").read_text(encoding="utf-8"))
+    st = tp["Statement"][0]
+    check("deploy: trust policy allows sts:AssumeRole only",
+          st["Action"] == "sts:AssumeRole" and st["Effect"] == "Allow")
+    check("deploy: trust policy parameterizes the assessment account",
+          "ASSESSMENT_ACCOUNT_UID" in json.dumps(tp))
+    tf = (ROOT / "deploy" / "assessment-role.tf").read_text(encoding="utf-8")
+    check("deploy: role attaches ReadOnlyAccess (System)",
+          "ReadOnlyAccess" in tf and 'policy_type = "System"' in tf)
+    check("deploy: role grants NO Administrator/write policy", "AdministratorAccess" not in tf)
+    check("deploy: role name is configurable (matches --assume-role-name)", "role_name" in tf)
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
     print("== validation / schema ==")
     test_validation()
     test_schema_sync()
+    test_deploy_templates()
     print("== multi-account (assume-role) ==")
     test_multi_account()
     print("== mask parity (python ⇆ in-browser) ==")

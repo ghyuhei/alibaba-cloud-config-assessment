@@ -124,13 +124,13 @@ aliyun vpc DescribeNatGateways --RegionId <r>                                 # 
 ```bash
 # RDS
 aliyun rds DescribeDBInstances --RegionId <r>                                 # 確認済
-aliyun rds DescribeDBInstanceIPArrayList --DBInstanceId <id>                  # 確認済: ホワイトリスト(0.0.0.0/0検出)
+aliyun rds DescribeDBInstanceIPArrayList --DBInstanceId <id>                  # 確認済(コレクタが各RDSで収集): ホワイトリスト Items.DBInstanceIPArray[].SecurityIPList(0.0.0.0/0検出)
 aliyun rds DescribeDBInstanceNetInfo --DBInstanceId <id>                      # 要確認: 公網/内網エンドポイント
 aliyun rds DescribeDBInstanceSSL --DBInstanceId <id>                          # 要確認
 aliyun rds DescribeDBInstanceTDE --DBInstanceId <id>                          # 要確認
 # Redis / Tair
 aliyun r-kvstore DescribeInstances --RegionId <r>                             # 確認済
-aliyun r-kvstore DescribeSecurityIps --InstanceId <id>                        # 要確認: ホワイトリスト
+aliyun r-kvstore DescribeSecurityIps --InstanceId <id>                        # 確認済(コレクタが各Redisで収集): ホワイトリスト SecurityIPList(0.0.0.0/0検出)
 aliyun r-kvstore DescribeDBInstanceNetInfo --InstanceId <id>                  # 要確認: 公網接続
 # KMS
 aliyun kms ListKeys --RegionId <r>                                            # 確認済

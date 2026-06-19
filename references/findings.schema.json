@@ -23,7 +23,8 @@
         "evidenceLocation": {"type": "string"},
         "expectedStateBasis": {"type": "string"},
         "constraints": {"type": "string"},
-        "assessor": {"type": "string"}
+        "assessor": {"type": "string"},
+        "currency": {"type": "string", "description": "Display prefix for the savings total, e.g. \"¥\" / \"$\" / \"CNY \""}
       }
     },
     "summary": {
@@ -74,6 +75,7 @@
           "source": {"type": "string"},
           "externalExposure": {"type": "boolean"},
           "estimatedSavings": {"type": "string"},
+          "estimatedMonthlySavings": {"type": "number", "description": "Machine-summable monthly saving (number, report.currency units) totaled in the report cost banner"},
           "tags": {"type": "array", "items": {"type": "string"}},
           "relatedTo": {"type": "array", "items": {"type": "string"}},
           "references": {

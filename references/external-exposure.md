@@ -79,7 +79,7 @@ OSSの公開はデータ漏えいに直結する。次を多層で確認する�
 ## 5. データベース・ミドルウェアの公開接続
 
 ### 5.1 RDS / PolarDB
-- 検知: **公網接続(public endpoint)の有無**、IPホワイトリストに `0.0.0.0/0`(全許可)(`DescribeDBInstanceIPArrayList`、`DescribeDBInstanceNetInfo` 相当は `要API Explorer確認`)、SSL/TLSの有無。
+- 検知: **公網接続(public endpoint)の有無**、IPホワイトリストに `0.0.0.0/0`(全許可)(`DescribeDBInstanceIPArrayList` の `Items.DBInstanceIPArray[].SecurityIPList`。**コレクタが各RDSで自動収集**。`DescribeDBInstanceNetInfo` 相当は `要API Explorer確認`)、SSL/TLSの有無。
 - Expected: 原則private(VPC内)接続のみ。公網接続は必要時のみで、ホワイトリストを特定IPに絞り、SSL必須。
 - 誤設定: 公網接続有効 + ホワイトリスト `0.0.0.0/0` + SSL無効 → 事実上インターネットに開いたDB。
 - severity: `0.0.0.0/0` ホワイトリスト + 公網接続 → **Critical**。
@@ -112,7 +112,7 @@ OSSの公開はデータ漏えいに直結する。次を多層で確認する�
 
 ## 7. イメージ・スナップショットの共有
 
-- 検知: 自定义镜像(custom image)の共有設定(他アカウントへ共有/公開)、スナップショットの共有(`DescribeImageSharePermission` / `DescribeSnapshot*` は `要API Explorer確認`)。
+- 検知: 自定义镜像(custom image)の共有設定(他アカウントへ共有/公開)、スナップショットの共有。**コレクタは `DescribeImages --ImageOwnerAlias self` を各regionで収集**し、各イメージの `IsPublic`(公開)・`IsSelfShared`(他アカウント共有)を捕捉する。共有先アカウントの詳細は `DescribeImageSharePermission --ImageId <id>`(確認済・読み取り専用)。スナップショット共有(`DescribeSnapshot*`)は `要API Explorer確認`。
 - Expected: 共有は必要なアカウントに限定。public共有は原則禁止。
 - 誤設定: 機微データを含むイメージ/スナップショットをpublicまたは広範cross-account共有。
 - severity: public共有 → **High〜Critical**。

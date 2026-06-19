@@ -3,6 +3,21 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.3.0] - 2026-06-19
+
+業績に直結する**セキュリティ強化**と**コスト削減**。`schemaVersion` は `1.0` のまま後方互換。
+
+### Added — Security（公開リソースの検出強化）
+- **公開データベース検出**: RDS/Redis をリストするだけでなく、各インスタンスの**IPホワイトリスト**(`DescribeDBInstanceIPArrayList` → `Items.DBInstanceIPArray[].SecurityIPList` / `DescribeSecurityIps` → `SecurityIPList`)を収集。**`0.0.0.0/0` の公開DBはここにしか出ない**ため、従来は見えていなかった侵害直結リスクを検出可能に。API仕様は公式ドキュメントで確認済(ハルシネーション無し)。`--max-db-instances`、打ち切りは coverage gap。
+- **公開/共有イメージ検出**: `DescribeImages --ImageOwnerAlias self` を各regionで収集し、`IsPublic`(公開)・`IsSelfShared`(他アカウント共有)を捕捉。共有先詳細は `DescribeImageSharePermission`(確認済)。
+
+### Added — Cost（削減額の可視化）
+- **推定削減額の合算表示**: 数値 `estimatedMonthlySavings` + `report.currency` を導入し、レポート先頭に **「推定削減額(合計): ¥X/月」** バナーを表示(経営報告で「いくら削れるか」が一目で分かる)。CSVにも列追加。
+- **アイドル資源の自動抽出**: コレクタが収集済みデータから idle EIP(`Available`)・未アタッチディスクを `cost-candidates.json` に自動集計し、`COST-*` finding 作成の起点に。
+
+### Tooling
+- 自己テスト 204 → 213。
+
 ## [1.2.1] - 2026-06-19
 
 ### Fixed

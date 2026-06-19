@@ -254,6 +254,10 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         if ftype is not None and not isinstance(ftype, str):
             warnings.append(f"{fid}: findingType は文字列(横断集約用のslug)で指定してください。")
 
+        ems = finding.get("estimatedMonthlySavings")
+        if ems is not None and (isinstance(ems, bool) or not isinstance(ems, (int, float))):
+            warnings.append(f"{fid}: estimatedMonthlySavings は数値(月額削減見込み)で指定してください。")
+
         norm_findings.append(finding)
 
     # Dangling relatedTo (a cross-link to a finding that does not exist).
@@ -394,6 +398,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .banner b{color:var(--exposure)}
   .banner.cov{background:var(--med-bg);border-color:#f0d28a;border-left-color:var(--med)}
   .banner.cov b{color:var(--med)}
+  .banner.cost{background:var(--ok-bg);border-color:#bfe3cb;border-left-color:var(--ok)}
+  .banner.cost b{color:var(--ok)}
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:12px 0}
   .panel h2{font-size:14px;margin:0 0 8px}
   .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -481,6 +487,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <div class="wrap">
   <div id="coverageBanner"></div>
   <div id="exposureBanner"></div>
+  <div id="costBanner"></div>
   <div class="tiles" id="tiles"></div>
   <div class="meta" id="pillarBar"></div>
   <div class="panel" id="progressPanel" hidden></div>
@@ -687,6 +694,18 @@ _TEMPLATE = r"""<!DOCTYPE html>
       row.addEventListener("click",go);
       row.addEventListener("keydown",function(e){ if(e.key==="Enter"||e.key===" "){ if(e.preventDefault)e.preventDefault(); go(); } });
       panel.appendChild(row); });
+  }
+  function renderCostBanner(){
+    var host=$("costBanner"); host.textContent="";
+    var total=0, n=0;
+    findings.forEach(function(f){ var v=f.estimatedMonthlySavings;
+      if(typeof v==="number" && isFinite(v) && v>0){ total+=v; n++; } });
+    if(total<=0) return;   // only show when there is a quantified saving
+    var cur=(DATA.report&&DATA.report.currency)||"";
+    var div=ce("div","banner cost");
+    var b=ce("b"); b.textContent="推定削減額(合計): "+cur+total.toLocaleString()+" / 月"; div.appendChild(b);
+    var s=ce("span"); s.textContent="  — コスト見直しで圧縮可能("+n+"件、要裏取り)。"; div.appendChild(s);
+    host.appendChild(div);
   }
   function renderCoverage(){
     var c=DATA.coverage||{}, host=$("coverageBanner"); host.textContent="";
@@ -898,7 +917,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
     var cols=[["id","ID"],["account","Account"],["findingType","FindingType"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
       ["externalExposure","ExternalExposure"],["title","Title"],["scope","Scope"],["current","Current"],
       ["expected","Expected"],["gap","Gap"],["risk","Risk"],["remediation","Remediation"],
-      ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],["estimatedSavings","EstimatedSavings"]];
+      ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],
+      ["estimatedSavings","EstimatedSavings"],["estimatedMonthlySavings","EstMonthlySavings"]];
     var rows=[cols.map(function(c){return '"'+c[1]+'"';}).concat(['"Status"','"ReviewOwner"','"Comment"']).join(",")];
     findings.forEach(function(f){ var e=entry(f.id);
       var cells=cols.map(function(c){ return csvCell(f[c[0]]); });
@@ -948,7 +968,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- init ---------------------------------------------------------------
   if(masking) document.body.classList.add("maskon");
   $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
-  renderCoverage(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); renderRollup(); buildFilters(); renderFindings();
+  renderCoverage(); renderCostBanner(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); renderRollup(); buildFilters(); renderFindings();
   // Deep-link: open directly at a finding when the URL carries #f-<id>.
   if(location.hash){ var hel=document.getElementById(location.hash.slice(1)); if(hel&&hel.scrollIntoView) hel.scrollIntoView({block:"start"}); }
 })();

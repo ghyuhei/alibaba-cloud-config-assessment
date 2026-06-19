@@ -83,7 +83,8 @@
   "confidence": "High",            // 任意。"High"|"Medium"|"Low"
   "source": "OSS Block Public Access doc", // 任意
   "externalExposure": true,        // 任意(bool)。外部公開ベクタなら true → 先頭サマリに集約
-  "estimatedSavings": "",          // 任意。costのみ。例 "¥約12,000/月"
+  "estimatedSavings": "",          // 任意。costのみ。表示用テキスト。例 "¥約12,000/月"
+  "estimatedMonthlySavings": 12000, // 任意。costのみ。数値(月額)。レポートが合算し「推定削減額(合計)」を表示。report.currency が単位表示
   "tags": ["oss", "anonymous-write"], // 任意(文字列配列)
   "relatedTo": ["EXPOSURE-003", "CP-001"], // 任意。関連finding ID配列(複合リスク/attack path)。HTMLで相互リンク化
   "references": [                  // 任意。関連リンク(配列)

@@ -643,6 +643,18 @@ def test_multi_account() -> None:
     colDB3._expand_db_whitelists("cn-hangzhou", [{"DBInstanceId": "-evil"}], "rds")
     check("db-exposure: unsafe instance id skipped", skipped == [])
 
+    # ----- K) cost-candidates auto-surfacing (idle EIPs / unattached disks) -----
+    tmpC = tempfile.mkdtemp(prefix="ali-cost-")
+    colC = ce.Collector(ce.parse_args(["--out", tmpC, "--regions", "cn-hangzhou"]))
+    colC.save("raw/vpc/eip-addresses/cn-hangzhou.json", {"data": {"EipAddresses": {"EipAddress": [
+        {"Status": "Available"}, {"Status": "InUse"}, {"Status": "Available"}]}}})
+    colC.save("raw/ecs/disks/cn-hangzhou.json", {"data": {"Disks": {"Disk": [
+        {"Status": "Available"}, {"Status": "In_use"}]}}})
+    colC._write_cost_candidates()
+    cc = json.loads((pathlib.Path(tmpC) / "cost-candidates.json").read_text(encoding="utf-8"))
+    check("cost-candidates: idle EIPs counted (Available only)", cc["totals"]["idleEips"] == 2)
+    check("cost-candidates: unattached disks counted (Available only)", cc["totals"]["unattachedDisks"] == 1)
+
     # ----- I) cross-account rollup (widespread misconfig view) -----
     tmpl = rr._TEMPLATE
     check("rollup: renderer + panel present", "function renderRollup" in tmpl and 'id="rollupPanel"' in tmpl)
@@ -663,6 +675,17 @@ def test_multi_account() -> None:
         groups.setdefault(k, set()).add(f.get("account"))
     check("rollup: oss-public spans 2 accounts", len(groups["oss-public"]) == 2)
     check("rollup: sg-open spans 1 account", len(groups["sg-open"]) == 1)
+
+    # ----- J) cost savings quantification (business impact) -----
+    check("cost: banner renderer + element present", "function renderCostBanner" in tmpl and 'id="costBanner"' in tmpl)
+    check("cost: CSV column present", '["estimatedMonthlySavings","EstMonthlySavings"]' in tmpl)
+    cs, wcs = rr.normalize({"report": {"currency": "¥"}, "findings": [
+        {"id": "A", "severity": "Medium", "title": "t", "estimatedMonthlySavings": 45000},
+        {"id": "B", "severity": "Low", "title": "t", "estimatedMonthlySavings": 12000}]})
+    check("cost: numeric savings pass validation", wcs == [])
+    check("cost: savings total", sum(f.get("estimatedMonthlySavings", 0) for f in cs["findings"]) == 57000)
+    _, wcsb = rr.normalize({"findings": [{"id": "A", "severity": "Low", "title": "t", "estimatedMonthlySavings": "lots"}]})
+    check("cost: non-number savings warns", any("estimatedMonthlySavings" in x for x in wcsb))
 
 
 def test_deploy_templates() -> None:

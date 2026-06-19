@@ -11,7 +11,8 @@
     "evidenceLocation": "./alicloud-evidence-20260617",
     "expectedStateBasis": "社内標準 + CIS Alibaba Cloud Foundation Benchmark + 等保2.0(該当時)",
     "constraints": "メンバーアカウント2件は権限不足で未評価 (EVIDENCE-001)",
-    "assessor": "Cloud Security"
+    "assessor": "Cloud Security",
+    "currency": "¥"
   },
   "summary": {
     "overview": "外部公開を最優先で点検した結果、Critical 2件 (OSS匿名書き込み、Redis公網0.0.0.0/0) と High 3件を検出。\nアイデンティティではroot AccessKeyの存在が最大の構造的リスク。コストではアイドルEIP/未アタッチディスクで月額削減余地あり。",
@@ -127,7 +128,7 @@
       "remediation": "owner確認の上、未使用EIPを解放、ディスクはスナップショット後に削除。固定IP依存(FW/DNS/ライセンス)に注意",
       "validation": "DescribeEipAddresses で InUse 以外が解消、Available ディスクが解消",
       "owner": "FinOps", "confidence": "Medium", "externalExposure": false,
-      "estimatedSavings": "¥約45,000/月 (要BSS裏取り)"
+      "estimatedSavings": "¥約45,000/月 (要BSS裏取り)", "estimatedMonthlySavings": 45000
     },
     {
       "id": "KMS-001", "severity": "Medium", "pillar": "security", "domain": "kms",

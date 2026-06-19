@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -165,6 +165,8 @@ REGIONAL_STEPS: list[dict[str, Any]] = [
      "params": {"PageSize": 100}, "items": ("SecurityGroups", "SecurityGroup")},
     {"label": "ecs/disks", "product": "ecs", "action": "DescribeDisks",
      "params": {"PageSize": 100}, "items": ("Disks", "Disk")},
+    {"label": "ecs/images", "product": "ecs", "action": "DescribeImages",
+     "params": {"ImageOwnerAlias": "self", "PageSize": 100}, "items": ("Images", "Image")},
     {"label": "vpc/vpcs", "product": "vpc", "action": "DescribeVpcs",
      "params": {"PageSize": 50}, "items": ("Vpcs", "Vpc")},
     {"label": "vpc/eip-addresses", "product": "vpc", "action": "DescribeEipAddresses",

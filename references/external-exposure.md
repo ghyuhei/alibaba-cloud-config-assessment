@@ -112,7 +112,7 @@ OSSの公開はデータ漏えいに直結する。次を多層で確認する�
 
 ## 7. イメージ・スナップショットの共有
 
-- 検知: 自定义镜像(custom image)の共有設定(他アカウントへ共有/公開)、スナップショットの共有(`DescribeImageSharePermission` / `DescribeSnapshot*` は `要API Explorer確認`)。
+- 検知: 自定义镜像(custom image)の共有設定(他アカウントへ共有/公開)、スナップショットの共有。**コレクタは `DescribeImages --ImageOwnerAlias self` を各regionで収集**し、各イメージの `IsPublic`(公開)・`IsSelfShared`(他アカウント共有)を捕捉する。共有先アカウントの詳細は `DescribeImageSharePermission --ImageId <id>`(確認済・読み取り専用)。スナップショット共有(`DescribeSnapshot*`)は `要API Explorer確認`。
 - Expected: 共有は必要なアカウントに限定。public共有は原則禁止。
 - 誤設定: 機微データを含むイメージ/スナップショットをpublicまたは広範cross-account共有。
 - severity: public共有 → **High〜Critical**。

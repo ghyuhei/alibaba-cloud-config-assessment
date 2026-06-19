@@ -642,6 +642,9 @@ def test_multi_account() -> None:
     colDB3.run_aliyun = lambda *a, **k: skipped.append(a) or {}  # type: ignore[method-assign]
     colDB3._expand_db_whitelists("cn-hangzhou", [{"DBInstanceId": "-evil"}], "rds")
     check("db-exposure: unsafe instance id skipped", skipped == [])
+    check("image-exposure: DescribeImages(self) collected (IsPublic/IsSelfShared)",
+          any(s["action"] == "DescribeImages" and s.get("params", {}).get("ImageOwnerAlias") == "self"
+              for s in ce.REGIONAL_STEPS))
 
     # ----- K) cost-candidates auto-surfacing (idle EIPs / unattached disks) -----
     tmpC = tempfile.mkdtemp(prefix="ali-cost-")

@@ -79,7 +79,7 @@ OSSの公開はデータ漏えいに直結する。次を多層で確認する�
 ## 5. データベース・ミドルウェアの公開接続
 
 ### 5.1 RDS / PolarDB
-- 検知: **公網接続(public endpoint)の有無**、IPホワイトリストに `0.0.0.0/0`(全許可)(`DescribeDBInstanceIPArrayList`、`DescribeDBInstanceNetInfo` 相当は `要API Explorer確認`)、SSL/TLSの有無。
+- 検知: **公網接続(public endpoint)の有無**、IPホワイトリストに `0.0.0.0/0`(全許可)(`DescribeDBInstanceIPArrayList` の `Items.DBInstanceIPArray[].SecurityIPList`。**コレクタが各RDSで自動収集**。`DescribeDBInstanceNetInfo` 相当は `要API Explorer確認`)、SSL/TLSの有無。
 - Expected: 原則private(VPC内)接続のみ。公網接続は必要時のみで、ホワイトリストを特定IPに絞り、SSL必須。
 - 誤設定: 公網接続有効 + ホワイトリスト `0.0.0.0/0` + SSL無効 → 事実上インターネットに開いたDB。
 - severity: `0.0.0.0/0` ホワイトリスト + 公網接続 → **Critical**。

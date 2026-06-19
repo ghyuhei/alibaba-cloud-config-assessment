@@ -445,12 +445,25 @@ class Collector:
         for region in self.args.regions:
             for step in REGIONAL_STEPS:
                 data = self.run_step(step, region=region)
-                if (step["product"], step["action"]) == ("ecs", "DescribeSecurityGroups"):
+                key = (step["product"], step["action"])
+                if key == ("ecs", "DescribeSecurityGroups"):
                     if not self.args.dry_run:
                         self._expand_security_groups(region, data)
                     elif is_management:
                         self.commands.append({"note": f"dynamic: DescribeSecurityGroupAttribute per SG in {region} "
                                                       f"(bounded by --max-sg-attributes)"})
+                elif key == ("rds", "DescribeDBInstances"):
+                    if not self.args.dry_run:
+                        self._expand_db_whitelists(region, data, "rds")
+                    elif is_management:
+                        self.commands.append({"note": f"dynamic: DescribeDBInstanceIPArrayList per RDS in {region} "
+                                                      "(0.0.0.0/0 public-DB detection; bounded by --max-db-instances)"})
+                elif key == ("r-kvstore", "DescribeInstances"):
+                    if not self.args.dry_run:
+                        self._expand_db_whitelists(region, data, "redis")
+                    elif is_management:
+                        self.commands.append({"note": f"dynamic: DescribeSecurityIps per Redis in {region} "
+                                                      "(0.0.0.0/0 public-Redis detection; bounded by --max-db-instances)"})
 
         # ActionTrail trails are account-wide; one regional call is enough.
         if self.args.regions:
@@ -653,6 +666,32 @@ class Collector:
             self.run_aliyun(f"ecs/sg-attribute/{region}/{sg_id}", "ecs",
                             "DescribeSecurityGroupAttribute",
                             {"SecurityGroupId": sg_id}, region=region)
+
+    def _expand_db_whitelists(self, region: str, instances: Any, kind: str) -> None:
+        """Fetch each database instance's IP whitelist — where ``0.0.0.0/0`` public
+        exposure is actually configured. Listing the instances is not enough: a
+        public RDS/Redis is invisible without its whitelist. ``kind`` is rds|redis."""
+        if not isinstance(instances, list):
+            instances = []
+        if kind == "rds":
+            id_field, product, action, base = "DBInstanceId", "rds", "DescribeDBInstanceIPArrayList", "rds/ip-whitelist"
+        else:
+            id_field, product, action, base = "InstanceId", "r-kvstore", "DescribeSecurityIps", "redis/security-ips"
+        if len(instances) > self.args.max_db_instances:
+            self.coverage_gaps.append({
+                "label": base, "region": region, "reason": "db-instance-limit",
+                "detail": f"{len(instances)} {kind} instances in {region}; IP whitelists fetched for first "
+                          f"{self.args.max_db_instances} only (raise --max-db-instances). "
+                          "A PUBLIC (0.0.0.0/0) database on an un-expanded instance would be MISSED.",
+            })
+        for inst in instances[: self.args.max_db_instances]:
+            db_id = inst.get(id_field) if isinstance(inst, dict) else None
+            if not db_id:
+                continue
+            if not is_safe_identifier(db_id):
+                self.errors.append({"label": base, "error": f"skipped unsafe {id_field}: {db_id!r}"})
+                continue
+            self.run_aliyun(f"{base}/{region}/{db_id}", product, action, {id_field: db_id}, region=region)
 
     def _capture_cli_meta(self) -> None:
         if self.args.dry_run or shutil.which("aliyun") is None:
@@ -976,6 +1015,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-cp-targets", type=int, default=200,
                    help="Max folders/accounts to fetch Control Policy attachments for.")
     p.add_argument("--max-sg-attributes", type=int, default=100)
+    p.add_argument("--max-db-instances", type=int, default=100,
+                   help="Max RDS/Redis instances to fetch IP whitelists for (public-DB detection).")
     p.add_argument("--max-oss-buckets", type=int, default=100)
     p.add_argument("--max-pages", type=int, default=20,
                    help="Max pages to follow per list call (completeness vs. cost).")
@@ -1004,6 +1045,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--max-rd-accounts must be >= 1")
     if args.max_cp_targets < 1:
         p.error("--max-cp-targets must be >= 1")
+    if args.max_db_instances < 1:
+        p.error("--max-db-instances must be >= 1")
     return args
 
 

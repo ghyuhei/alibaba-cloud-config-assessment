@@ -621,6 +621,28 @@ def test_multi_account() -> None:
 
     check("coverage: banner caps long unassessed list", "slice(0,12)" in rr._TEMPLATE and "…他" in rr._TEMPLATE)
 
+    # ----- J) public-DB detection: RDS/Redis IP whitelist expansion -----
+    colDB = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-db-"), "--regions", "cn-hangzhou"]))
+    seen_db: list = []
+    colDB.run_aliyun = lambda label, product, action, params=None, region=None, sensitive=False: (  # type: ignore[method-assign]
+        seen_db.append((action, dict(params or {}))), {})[1]
+    colDB._expand_db_whitelists("cn-hangzhou", [{"DBInstanceId": "rm-abc"}, {"DBInstanceId": "rm-def"}], "rds")
+    colDB._expand_db_whitelists("cn-hangzhou", [{"InstanceId": "r-xyz"}], "redis")
+    rds_ids = [p["DBInstanceId"] for a, p in seen_db if a == "DescribeDBInstanceIPArrayList"]
+    redis_ids = [p["InstanceId"] for a, p in seen_db if a == "DescribeSecurityIps"]
+    check("db-exposure: RDS IP whitelist fetched per instance", rds_ids == ["rm-abc", "rm-def"])
+    check("db-exposure: Redis whitelist fetched per instance", redis_ids == ["r-xyz"])
+    colDB2 = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(), "--regions", "cn-hangzhou", "--max-db-instances", "1"]))
+    colDB2.run_aliyun = lambda *a, **k: {}  # type: ignore[method-assign]
+    colDB2._expand_db_whitelists("cn-hangzhou", [{"DBInstanceId": "rm-1"}, {"DBInstanceId": "rm-2"}], "rds")
+    check("db-exposure: instance-limit truncation -> coverage gap",
+          any(g.get("reason") == "db-instance-limit" for g in colDB2.coverage_gaps))
+    colDB3 = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(), "--regions", "cn-hangzhou"]))
+    skipped: list = []
+    colDB3.run_aliyun = lambda *a, **k: skipped.append(a) or {}  # type: ignore[method-assign]
+    colDB3._expand_db_whitelists("cn-hangzhou", [{"DBInstanceId": "-evil"}], "rds")
+    check("db-exposure: unsafe instance id skipped", skipped == [])
+
     # ----- I) cross-account rollup (widespread misconfig view) -----
     tmpl = rr._TEMPLATE
     check("rollup: renderer + panel present", "function renderRollup" in tmpl and 'id="rollupPanel"' in tmpl)

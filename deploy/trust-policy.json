@@ -5,7 +5,7 @@
       "Effect": "Allow",
       "Action": "sts:AssumeRole",
       "Principal": {
-        "RAM": ["acs:ram::<ASSESSMENT_ACCOUNT_UID>:root"]
+        "RAM": ["acs:ram::<ASSESSMENT_ACCOUNT_UID>:<ASSESSMENT_PRINCIPAL>"]
       }
     }
   ]

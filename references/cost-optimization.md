@@ -114,7 +114,7 @@
 
 ## 報告のしかた
 
-- finding形式は `finding-taxonomy.md` に従い、`estimatedSavings`(表示用テキスト)に加え **`estimatedMonthlySavings`(数値・月額)** を入れる。レポートが全findingを合算し、先頭に **「推定削減額(合計): <currency>X/月」** バナーを出す(`report.currency` が単位表示)。これが経営報告での「いくら削れるか」になる。
-- コレクタは収集済みデータから明らかなアイドル資源(`Available` のEIP/未アタッチディスク)を **`cost-candidates.json`** に自動集計する。これを起点に `COST-*` finding を作り、`estimatedMonthlySavings` を付ける。
+- finding形式は `finding-taxonomy.md` に従い、`estimatedSavings`(表示用テキスト)に加え **`estimatedMonthlySavings`(数値・月額)** を入れる。レポートが全findingを合算し、先頭に **「推定削減額(合計): <currency>X/月 (<currency>Y/年)」** バナーを出す(`report.currency` が単位表示)。これが経営報告での「いくら削れるか」になる。
+- コレクタは収集済みデータから明らかなアイドル資源(`Available` のEIP/未アタッチディスク)を **`cost-candidates.json`** に自動集計する。`--rd-assess-members` 実行時は `raw/accounts/<uid>/` のメンバー証跡も `byScope` と `byRegion` に横断集計する。これを起点に `COST-*` finding を作り、`estimatedMonthlySavings` を付ける。
 - 「削減見込み」「裏取り方法(BSS)」「実行順序」「リスク(可用性/セキュリティ)」をセットで出す。金額は必ずBSSで裏取りしてから断定する。
 - セキュリティ・可用性を損なう削減(ログ保持短縮、冗長性削減)は、トレードオフを明示してからにする。

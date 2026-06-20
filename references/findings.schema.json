@@ -14,7 +14,7 @@
       "properties": {
         "title": {"type": "string"},
         "generatedAt": {"type": "string"},
-        "reportId": {"type": "string"},
+        "reportId": {"type": "string", "maxLength": 64},
         "partition": {"type": "string", "enum": ["china", "international"]},
         "scope": {"type": "string", "enum": ["single-account", "resource-directory"]},
         "assessmentType": {"type": "string", "enum": ["artifact", "live", "delta", "remediation"]},
@@ -41,8 +41,8 @@
       "description": "Assessment completeness (esp. multi-account). Surfaced as a banner so a partial scan never looks complete.",
       "additionalProperties": true,
       "properties": {
-        "accountsAssessed": {"type": "integer"},
-        "accountsTotal": {"type": "integer"},
+        "accountsAssessed": {"type": "integer", "minimum": 0},
+        "accountsTotal": {"type": "integer", "minimum": 0},
         "unassessedAccounts": {"type": "array", "items": {"type": "string"}},
         "incomplete": {"type": "boolean"},
         "notes": {"type": "string"}
@@ -55,7 +55,7 @@
         "required": ["id", "severity", "title"],
         "additionalProperties": true,
         "properties": {
-          "id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$"},
+          "id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]+$", "maxLength": 128},
           "severity": {"type": "string", "enum": ["Critical", "High", "Medium", "Low", "Info"]},
           "pillar": {"type": "string", "enum": ["security", "cost", "best-practice"]},
           "domain": {"type": "string"},
@@ -68,6 +68,8 @@
           "expected": {"type": "string"},
           "gap": {"type": "string"},
           "risk": {"type": "string"},
+          "businessImpact": {"type": "string", "description": "Business impact in plain language: revenue, cost, compliance, availability, or incident blast radius"},
+          "priorityReason": {"type": "string", "description": "Why this should be handled in this order, e.g. external exposure, multi-account blast radius, or annualized savings"},
           "remediation": {"type": "string"},
           "validation": {"type": "string"},
           "owner": {"type": "string"},
@@ -75,7 +77,7 @@
           "source": {"type": "string"},
           "externalExposure": {"type": "boolean"},
           "estimatedSavings": {"type": "string"},
-          "estimatedMonthlySavings": {"type": "number", "description": "Machine-summable monthly saving (number, report.currency units) totaled in the report cost banner"},
+          "estimatedMonthlySavings": {"type": "number", "minimum": 0, "description": "Machine-summable monthly saving (finite non-negative number, report.currency units) totaled in the report cost banner"},
           "tags": {"type": "array", "items": {"type": "string"}},
           "relatedTo": {"type": "array", "items": {"type": "string"}},
           "references": {

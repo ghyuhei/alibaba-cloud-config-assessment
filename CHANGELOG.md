@@ -3,6 +3,45 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.4.0] - 2026-06-20
+
+### Added — メンバーアカウントのOSS被覆(業績直結のセキュリティ)
+- **メンバーアカウントのOSSを収集**: 従来 `ossutil` は assumed-role の env 認証に非対応で、`--rd-assess-members` ではメンバーのOSSが未収集(=外部公開の最重要ベクタが見えない)だった。同梱の **`aliyun oss`**(ossutil 2.0。標準の認証チェーン=プロファイル/env を使用)を採用し、メンバーごとに `raw/accounts/<uid>/oss/` へ収集。
+  - 公式ドキュメントで `aliyun oss` が `--profile`・標準認証チェーン対応・読み取り専用 `ls`/`stat` を持つことを確認。
+  - 既存の **完全一致の read-only 引数ガード**(`ls -s` / `stat oss://<valid>` / `bucket-policy --method get`)とバケット名検証をそのまま適用。一時secret/tokenはcmdline・ディスクに出さず、保存出力は scrub 済み。管理アカウントのossutilパスは無変更。
+  - これで**全RDアカウントのOSS公開バケットを検出**できる。自己テスト +7。
+
+## [1.3.1] - 2026-06-20
+
+Enterprise運用での誤判定・誤共有・誤帰属を潰す安全側の修正。`schemaVersion` は `1.0` のまま後方互換。
+
+### Fixed — Evidence Integrity
+- **aliyun出力をJSON固定**: 全API呼び出しに `--output json` を付け、終了コード0でもJSONでないstdoutは `coverageGaps`(`non-json-output`) として評価不能にする。CLI既定のtable/text出力を空データとして「問題なし」と誤判定するfalse negativeを防止。
+- **失敗読取を全面的にfail closed化**: 空stdout・一般APIエラー・timeout・CLI欠落・ページングcursor停止・OSS読取失敗を明示的なcoverage gapにする。`--fail-on-coverage-gap` は証跡を保存した後に終了コード2を返し、Enterprise/CIで不完全スキャンを止められる。
+- **公式ページング契約へ追従**: RDS `DescribeDBInstances` は `MaxResults`/`NextToken` を使い、`TotalRecordCount`/`PageRecordCount` も解釈する。Resource Directoryの招待成功メンバー(`InviteSuccess`)を評価対象に含め、skip/上限超過/不正IDを未評価として明示する。
+- **ossutil許可リストを引数列単位に限定**: `bucket-policy --method put` 等の副作用操作を、サブコマンド名だけでなく完全な引数形式で拒否する。
+- **`--all-regions --dry-run` の計画漏れ修正**: dry-runでも `DescribeRegions` を計画に出し、実行時に全region展開されることをmanifestへ明示。計画レビューでregion収集が抜けて見える問題を解消。
+- **クロスアカウント既定ロールを最小権限化**: `--assume-role-name` の既定を `ReadOnlyAuditRole` に変更。`ResourceDirectoryAccountAccessRole`(AdministratorAccess)は明示指定時だけ使う。
+
+### Fixed — Sensitive Data Handling
+- **マスクの完全性修正**: `--mask` が任意JSONキー内のUID/IP/AccessKey IDを伏字化するよう修正。valueだけ伏字化してkeyから漏れる問題を解消。
+- **IPv6文書用レンジ判定修正**: `2001:db8::/32` だけを文書用として保持し、`2001:db80::/32` 等の実到達し得るIPv6を伏字化する。
+- **ブラウザ表示マスクの漏れ修正**: title/metadata/account選択肢/finding ID/関連chip/owner/comment/出力名を再描画し、マスク中はレビュー入力を読み取り専用、IDリンクコピーを無効化する。注釈付きHTMLの初期状態配置も修正し、再読込で状態を確実に復元する。
+- **CSV式注入と状態importを強化**: 空白後の数式prefixも無害化し、importを5MiB・既知finding ID・report ID確認に制限する。
+
+### Added — Business / Cost
+- **メンバー横断のコスト候補集計**: `cost-candidates.json` が管理/現在アカウントに加え、評価済みメンバーの `raw/accounts/<uid>/` も `byScope` / `byRegion` に合算。Resource Directory全体の削減余地を見落とさない。
+- **年換算の削減額表示**: HTMLレポートのコストバナーが月額合計に加え年換算を表示。各findingに `businessImpact` / `priorityReason` を任意で持てるようにし、CSV/検索/Markdownにも出力。
+
+### Added — Assurance
+- **OSS証跡の帰属注意**: `ossutil` は `aliyun` CLIと別認証になり得るため、OSS収集前の `GetCallerIdentity` とadvisoryを保存し、誤アカウント証跡を検出しやすくした。
+- **展開テンプレートの信頼既定を専用ロール化**: `deploy/` のTerraform/JSONは評価アカウント全体ではなく `role/AssessmentRunner` を信頼する既定に変更。
+- **入力契約とIaC安全性**: finding必須項目・有限/非負削減額・coverage値を検証。TerraformはUID/principal/role名を検証し、provider majorを固定し、destroy時の強制関連解除を既定から除外。
+- **非strict入力の安全な縮退**: 重複finding IDはレビュー状態の衝突を避けて一意IDへ補正し、不正な月額削減値は警告した上で表示・合算対象から除外する。
+- **回帰検証を拡張**: jsdomでマスク時の表示漏れと注釈HTML再読込を検査。CIをPython 3.9–3.14、固定ruff/bandit/jsdom、Terraform fmt/init/validateへ拡張。
+- **CSPと供給網を強化**: HTML実行スクリプトを生成時SHA-256 hashで固定し、`script-src 'unsafe-inline'` を除去。GitHub Actionsをcommit SHAで固定し、署名検証済みAlibaba provider lockを複数OS checksum付きで追跡する。
+- **空のResource Directoryを正しく扱う**: `ListAccounts` は管理アカウントを返さないため、メンバー0件を正常完了として扱う。応答形状欠落は別途coverage gapにする。
+
 ## [1.3.0] - 2026-06-19
 
 業績に直結する**セキュリティ強化**と**コスト削減**。`schemaVersion` は `1.0` のまま後方互換。

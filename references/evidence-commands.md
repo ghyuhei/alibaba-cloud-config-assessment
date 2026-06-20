@@ -140,7 +140,7 @@ aliyun kms GetKeyRotationStatus --KeyId <id> --RegionId <r>                   # 
 
 ### OSS（ossutil / OSS API。RPCの Describe/List とは別系統）
 
-OSSは `aliyun <product>` のRPC形式ではなく、`ossutil`(推奨)またはOSS REST/SDKで確認する。**いずれも読み取り専用コマンドだけ使う。**
+OSSは `aliyun <product>` のRPC形式ではなく、`ossutil` または同梱の **`aliyun oss`**(ossutil 2.0)で確認する。**いずれも読み取り専用コマンドだけ使う。** コレクタは管理アカウントを `ossutil`、メンバーアカウント(`--rd-assess-members`)を `aliyun oss`(assumed-roleのenv認証に対応)で収集する。`aliyun oss ls`/`stat` は `ossutil` と同一構文。
 
 ```bash
 ossutil ls                                          # バケット一覧(確認済)
@@ -199,7 +199,7 @@ aliyun cms DescribeMetricList --Namespace acs_ecs_dashboard --MetricName CPUUtil
 
 ## ページング（網羅性）
 
-Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は3方式のページング(`PageNumber`/`PageSize`+`TotalCount`、`Marker`+`IsTruncated`、`NextToken`)を**自動でたどり全件マージ**する。各ページは `raw/<label>.pNN.json` に、統合結果は `raw/<label>.json`(`coverageComplete` 付き)に保存する。
+Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数が小さい(多くは10件)。`collect_evidence.py` は3方式のページング(`PageNumber`/`PageSize`+`TotalCount`/`TotalRecordCount`、`Marker`/`NextMarker`+`IsTruncated`、`NextToken`)を**自動でたどり全件マージ**する。各ページは `raw/<label>.pNN.json` に、統合結果は `raw/<label>.json`(`coverageComplete` 付き)に保存する。cursorが同じ値を返し続けた場合も `pagination-stalled` coverage gapで停止する。
 
 - 既定で1リスト最大 `--max-pages`(=20)ページまで。これを超えた場合は `manifest.json` の `coverageGaps` に `page-limit` として記録され、`README.txt` の `COVERAGE:` 行が `GAP(S)` を示す。**打ち切りを「評価済み」と扱わない**。
 - 安全组ルール展開(`DescribeSecurityGroupAttribute`)は安全组 `--max-sg-attributes`(=100)件まで。超過時は `sg-attr-limit` gapを記録(未展開の安全组に `0.0.0.0/0` があれば見落とす)。
@@ -211,6 +211,7 @@ Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数�
 aliyun ecs DescribeInstances --RegionId <r> --PageSize 100 --PageNumber 2
 # NextToken 方式(ALB/NLB/Config/ResourceManager): 応答の NextToken を渡す
 aliyun alb ListLoadBalancers --RegionId <r> --MaxResults 100 --NextToken <token>
+aliyun rds DescribeDBInstances --RegionId <r> --MaxResults 100 --NextToken <token>
 # Marker 方式(RAM/IMS): IsTruncated=true の間 Marker を渡す
 aliyun ram ListUsers --Marker <marker>
 ```

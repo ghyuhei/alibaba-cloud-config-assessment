@@ -11,7 +11,9 @@ Exits non-zero if any check fails.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -76,12 +78,17 @@ def test_render() -> None:
           rr.mask_value("127.0.0.1 255.255.255.255") == "127.0.0.1 255.255.255.255")
     check("mask: invalid quad (octet>255) preserved", rr.mask_value("ver 999.1.2.3") == "ver 999.1.2.3")
     check("mask: public IPv6 redacted", "2400:3200:baba::1" not in rr.mask_value("eip 2400:3200:baba::1"))
+    check("mask: only exact IPv6 documentation prefix is preserved",
+          rr.mask_value("2001:db8::1") == "2001:db8::1"
+          and rr.mask_value("2001:db80::1") == "xx:xx::xx")
     check("mask: IPv6 sentinels preserved",
           rr.mask_value("lb ::/0 host ::1") == "lb ::/0 host ::1")
     check("mask: MAC address preserved (not IPv6)", rr.mask_value("mac 00:1a:2b:3c:4d:5e") == "mac 00:1a:2b:3c:4d:5e")
     nested = rr.mask_data({"a": ["pub 47.88.1.1", {"b": "LTAI5tZZZZZZZZ"}], "keep": "0.0.0.0/0"})
     check("mask_data recurses (redacts public)", "47.88.1.1" not in json.dumps(nested) and "LTAI5tZZZZZZZZ" not in json.dumps(nested))
     check("mask_data preserves 0.0.0.0/0", "0.0.0.0/0" in json.dumps(nested))
+    keyed = rr.mask_data({"1234567890123456": "x"})
+    check("mask_data redacts sensitive dictionary keys", "1234567890123456" not in json.dumps(keyed))
 
     check_raises("normalize: non-dict top -> SystemExit", SystemExit, lambda: rr.normalize([1, 2]))
     check_raises("normalize: findings not list -> SystemExit", SystemExit, lambda: rr.normalize({"findings": "x"}))
@@ -91,7 +98,9 @@ def test_render() -> None:
     check("normalize: unknown severity -> Info + warning", out["findings"][0]["severity"] == "Info" and any("severity" in w for w in warns))
     check("normalize: missing id -> synthesized", out["findings"][0]["id"].startswith("F-"))
     out, warns = rr.normalize({"findings": [{"id": "D", "title": "a"}, {"id": "D", "title": "b"}]})
-    check("normalize: duplicate id -> warning", any("重複" in w for w in warns))
+    check("normalize: duplicate id -> warning + collision-safe rename",
+          any("重複" in w for w in warns)
+          and [f["id"] for f in out["findings"]] == ["D", "D-dup2"])
     outp, _ = rr.normalize({"findings": [{"id": "P1", "severity": "Low", "title": "t", "pillar": "Security"}]})
     check("normalize: pillar lowercased", outp["findings"][0]["pillar"] == "security")
 
@@ -105,9 +114,18 @@ def test_render() -> None:
     })
     html = rr.build_html(data, mask_default=False)
     check("html: data script present", '<script type="application/json" id="report-data">' in html)
+    check("html: initial review state precedes executable script",
+          html.index('id="initial-review-state"') < html.index("<script>\n(function(){"))
     m = re.search(r'<script type="application/json" id="report-data">(.*?)</script>', html, re.S)
     check("html: payload has no raw '<'", m is not None and "<" not in m.group(1))
     check("html: CSP meta present", "Content-Security-Policy" in html and "connect-src 'none'" in html)
+    csp_hash = re.search(r"script-src 'sha256-([^']+)'", html)
+    executable = re.search(r"<script>(\n\(function\(\).*?)</script>", html, re.S)
+    actual_hash = (base64.b64encode(hashlib.sha256(
+        executable.group(1).encode("utf-8")).digest()).decode("ascii") if executable else "")
+    check("html: CSP pins executable script by hash",
+          csp_hash is not None and csp_hash.group(1) == actual_hash
+          and "script-src 'unsafe-inline'" not in html)
     check("html: title html-escaped", "<title>T&lt;x&gt;</title>" in html)
     for pat in [r'<script[^>]+src\s*=', r'<link\b', r'@import', r'\bfetch\s*\(', r'XMLHttpRequest', r'<iframe']:
         check("html: no external/loader " + pat, re.search(pat, html, re.I) is None)
@@ -129,7 +147,7 @@ def test_render() -> None:
     # the report must keep the new controls while staying fully offline.
     tmpl = rr._TEMPLATE
     check("ux: CSV export present", "function exportCsv" in tmpl and 'id="exportCsv"' in tmpl)
-    check("ux: CSV formula-injection guard", "function csvCell" in tmpl and r"/^[=+\-@\t\r]/" in tmpl)
+    check("ux: CSV formula-injection guard", "function csvCell" in tmpl and r"/^\s*[=+\-@]/" in tmpl)
     check("ux: clipboard copy + markdown", "function copyText" in tmpl and "function findingMarkdown" in tmpl)
     check("ux: relatedTo cross-links", "f.relatedTo" in tmpl and "relchip" in tmpl)
     check("ux: quick triage + reset presets", 'id="quickAction"' in tmpl and 'id="resetFilter"' in tmpl)
@@ -153,6 +171,8 @@ def test_render() -> None:
     check("robust: explicit reportId honored + sanitized", rr.compute_report_id(c1) == "my_id_123")
     check("robust: sanitizeEntry + STATUS_SET present", "function sanitizeEntry" in tmpl and "STATUS_SET" in tmpl)
     check("robust: import uses sanitizeEntry", "state[k]=sanitizeEntry(inc[k])" in tmpl)
+    check("robust: attacker-controlled maps use null prototypes",
+          "Object.create(null)" in tmpl and "FINDING_IDS" in tmpl)
     check("robust: print hides per-finding actions", ".factions{display:none" in tmpl)
     big, _ = rr.normalize({"report": {"title": "big"},
                            "findings": [{"id": f"F{i}", "severity": "Low", "title": f"t{i}", "pillar": "security"}
@@ -193,7 +213,8 @@ def test_render() -> None:
 # ---------------------------------------------------------------------------
 _PARITY_INPUTS = [
     "安全组 0.0.0.0/0 SSH(22)", "SourceCidrIp=0.0.0.0/0", "Ipv6SourceCidrIp=::/0",
-    "EIP 2400:3200:baba::1", "240e:3b7:3251:1d00::100", "2603:1030::1", "2001:db8::1",
+    "EIP 2400:3200:baba::1", "240e:3b7:3251:1d00::100", "2603:1030::1",
+    "2001:db8::1 2001:0db8::2 2001:db80::1",
     "47.88.1.1 10.20.30.40 192.168.1.1 172.16.5.4 172.32.0.1",
     "127.0.0.1 255.255.255.255 169.254.1.1",
     "100.64.0.1 203.0.113.5 198.51.100.9 192.0.2.1 198.18.0.1 192.88.99.1",
@@ -243,7 +264,7 @@ def test_mask_parity() -> None:
 
     harness2 = ("var masking=false;\n" + _slice("function ipv4IsGlobal", "function setText(el,t)")
                 + "\n" + _slice("function csvCell", "function exportCsv")
-                + '\nconsole.log(JSON.stringify(["=SUM(A1)","@x","-2","a\\"b","ok"].map(csvCell)));\n')
+                + '\nconsole.log(JSON.stringify(["=SUM(A1)","@x","-2","a\\"b","ok","  =CMD()"].map(csvCell)));\n')
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
         fh.write(harness2)
         h2 = fh.name
@@ -254,6 +275,7 @@ def test_mask_parity() -> None:
     check("csv: formula-prefix neutralized", cells[0] == "\"'=SUM(A1)\"" and cells[1] == "\"'@x\"" and cells[2] == "\"'-2\"")
     check("csv: internal quotes doubled", cells[3] == '"a""b"')
     check("csv: benign cell only quoted", cells[4] == '"ok"')
+    check("csv: whitespace-prefixed formula neutralized", cells[5] == '"\'  =CMD()"')
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +286,14 @@ def test_collector() -> None:
         check("readonly verb accepted: " + verb, ce.is_read_only_action(verb + "Things"))
     for verb in ["Create", "Delete", "Modify", "Set", "Put", "Add", "Authorize", "Enable", "Stop"]:
         check("write verb rejected: " + verb, not ce.is_read_only_action(verb + "Thing"))
+    check("ossutil: exact read-only forms accepted",
+          ce.is_allowed_ossutil_args(["ls", "-s"])
+          and ce.is_allowed_ossutil_args(["stat", "oss://bucket-a"])
+          and ce.is_allowed_ossutil_args(["bucket-policy", "--method", "get", "oss://bucket-a"]))
+    check("ossutil: mutating/extra forms rejected",
+          not ce.is_allowed_ossutil_args(["bucket-policy", "--method", "put", "oss://bucket-a"])
+          and not ce.is_allowed_ossutil_args(["rm", "oss://bucket-a"])
+          and not ce.is_allowed_ossutil_args(["ls", "-s", "--config-file", "unexpected-config"]))
 
     all_steps = ce.GLOBAL_STEPS + ce.RD_MEMBER_STEPS + ce.REGIONAL_STEPS
     check("registry: all actions read-only", all(ce.is_read_only_action(s["action"]) for s in all_steps))
@@ -284,12 +314,54 @@ def test_collector() -> None:
                  lambda: col.run_aliyun("t", "ecs", "DeleteInstance"))
     check_raises("ossutil rejects non-readonly subcommand", ValueError,
                  lambda: col._run_ossutil("t", ["rm", "oss://x"]))
+    check_raises("aliyun oss rejects non-readonly subcommand", ValueError,
+                 lambda: col._run_aliyun_oss("t", ["rm", "oss://x"]))
+
+    # Member-account OSS via `aliyun oss` (closes the previous member-oss gap):
+    # rides assumed-role env creds, never puts the secret on the command line.
+    tmp_oss = tempfile.mkdtemp(prefix="ali-moss-")
+    col_oss = ce.Collector(ce.parse_args(["--out", tmp_oss, "--regions", "cn-hangzhou", "--include-oss-acl"]))
+    col_oss._scope = "accounts/2001"
+    col_oss._cred_env = {"ALIBABA_CLOUD_ACCESS_KEY_ID": "k", "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "sekretAKSecret123",
+                         "ALIBABA_CLOUD_SECURITY_TOKEN": "STS.LongSessionToken99999"}
+    oss_calls: list = []
+
+    def _fake_oss(cmd, **kw):
+        oss_calls.append(cmd)
+        if cmd[:3] == ["aliyun", "oss", "ls"]:
+            return types.SimpleNamespace(returncode=0, stdout="oss://member-bucket\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="ACL: private (token STS.LongSessionToken99999)\n", stderr="")
+
+    _orig = ce.subprocess.run
+    _orig_which = ce.shutil.which
+    ce.subprocess.run = _fake_oss
+    ce.shutil.which = lambda binary: "/usr/bin/" + binary  # pretend `aliyun` is on PATH
+    try:
+        col_oss._collect_oss(via_cli=True)
+    finally:
+        ce.subprocess.run = _orig
+        ce.shutil.which = _orig_which
+    check("member-oss: uses `aliyun oss` ls", any(c[:3] == ["aliyun", "oss", "ls"] for c in oss_calls))
+    check("member-oss: stat per bucket via aliyun oss", any(c[:3] == ["aliyun", "oss", "stat"] for c in oss_calls))
+    check("member-oss: env creds (no --profile on cmd)", all("--profile" not in c for c in oss_calls))
+    check("member-oss: secret never on command line", all("sekretAKSecret123" not in " ".join(c) for c in oss_calls))
+    stat_raw = (pathlib.Path(tmp_oss) / "raw/accounts/2001/oss/stat/member-bucket.json")
+    check("member-oss: evidence written under member scope", stat_raw.exists())
+    check("member-oss: token scrubbed from saved OSS output",
+          "STS.LongSessionToken99999" not in stat_raw.read_text(encoding="utf-8"))
 
     # Hardening: unsafe dynamically-derived identifiers must be rejected.
     check("safe-id: normal ids/names accepted",
           ce.is_safe_identifier("sg-abc123") and ce.is_safe_identifier("alice@corp.onaliyun.com"))
     check("safe-id: flag-like / junk rejected",
           not ce.is_safe_identifier("-rf") and not ce.is_safe_identifier("a b") and not ce.is_safe_identifier(""))
+    check("account-id: 16-20 digits only",
+          ce.ACCOUNT_ID_RE.fullmatch("1234567890123456") is not None
+          and ce.ACCOUNT_ID_RE.fullmatch("12345678901234567890") is not None
+          and ce.ACCOUNT_ID_RE.fullmatch("acct-123") is None)
+    check("oss bucket: official lowercase/hyphen shape",
+          ce.OSS_BUCKET_RE.fullmatch("valid-bucket-123") is not None
+          and ce.OSS_BUCKET_RE.fullmatch("Invalid_Bucket") is None)
 
     # Partition/region mismatch advisory.
     col_cn = ce.Collector(ce.parse_args(["--dry-run", "--partition", "international",
@@ -369,8 +441,13 @@ def test_pagination() -> None:
     check("next: NextToken wins + drops PageNumber", nt == {"MaxResults": 100, "NextToken": "t1"})
     mk = ce._next_page_params({"IsTruncated": True, "Marker": "m1"}, {})
     check("next: Marker/IsTruncated", mk == {"Marker": "m1"})
+    nmk = ce._next_page_params({"IsTruncated": True, "NextMarker": "m2", "Marker": "old"}, {})
+    check("next: NextMarker takes precedence", nmk == {"Marker": "m2"})
     pn = ce._next_page_params({"TotalCount": 250, "PageNumber": 1, "PageSize": 100}, {"PageSize": 100})
     check("next: PageNumber advances", pn == {"PageSize": 100, "PageNumber": 2})
+    rds = ce._next_page_params(
+        {"TotalRecordCount": 250, "PageNumber": 1, "PageRecordCount": 100}, {"PageSize": 100})
+    check("next: RDS TotalRecordCount advances", rds == {"PageSize": 100, "PageNumber": 2})
     check("next: exhausted -> None",
           ce._next_page_params({"TotalCount": 250, "PageNumber": 3, "PageSize": 100}, {}) is None)
     check("next: no pagination markers -> None", ce._next_page_params({"Items": []}, {}) is None)
@@ -415,6 +492,16 @@ def test_pagination() -> None:
     check("paginate max-pages: records page-limit gap",
           any(g.get("reason") == "page-limit" for g in col4.coverage_gaps))
 
+    # Broken APIs/wrappers sometimes repeat a cursor forever. Stop immediately
+    # instead of spending the full page budget and pretending the list is complete.
+    col5, calls5 = _fake_collector(
+        tempfile.mkdtemp(prefix="ali-page5-"),
+        [{"Users": {"User": [{"n": "a"}]}, "IsTruncated": True, "Marker": "same"}])
+    m5 = col5._collect_list("ram/users", "ram", "ListUsers", {"Marker": "same"}, ("Users", "User"))
+    check("paginate stalled: stops after repeated cursor", len(calls5) == 1 and len(m5) == 1)
+    check("paginate stalled: records coverage gap",
+          any(g.get("reason") == "pagination-stalled" for g in col5.coverage_gaps))
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -437,6 +524,11 @@ def test_validation() -> None:
     check("validate: dangling relatedTo warns",
           any("リンク切れ" in x for x in warns({"findings": [{**base, "relatedTo": ["NOPE"]}]})))
     check("validate: unsafe id warns", any("アンカー" in x for x in warns({"findings": [{**base, "id": "bad id!"}]})))
+    check("validate: missing required fields warn",
+          len(warns({"findings": [{}]})) >= 3)
+    check("validate: non-finite/negative savings warn",
+          any("有限数" in x for x in warns({"findings": [{**base, "estimatedMonthlySavings": float("nan")}]}))
+          and any("有限数" in x for x in warns({"findings": [{**base, "estimatedMonthlySavings": -1}]})))
     out, _ = rr.normalize({"findings": [{**base, "confidence": "high"}]})
     check("validate: confidence normalized to canonical", out["findings"][0]["confidence"] == "High")
 
@@ -447,6 +539,12 @@ def test_validation() -> None:
     check_raises("strict: warnings cause non-zero exit", SystemExit,
                  lambda: rr.main([str(bad), "-o", out_html, "--strict"]))
     check("strict: no output written when aborting", not pathlib.Path(out_html).exists())
+
+    nonstandard = pathlib.Path(tempfile.mkdtemp()) / "nan.json"
+    nonstandard.write_text('{"findings":[{"id":"A","severity":"Low","title":"t",'
+                           '"estimatedMonthlySavings":NaN}]}', encoding="utf-8")
+    check_raises("json: NaN/Infinity constants rejected", SystemExit,
+                 lambda: rr.main([str(nonstandard), "-o", str(nonstandard) + ".html"]))
 
     # Bundled example must be schema-clean (zero warnings).
     example = json.loads((ROOT / "examples" / "findings.example.json").read_text(encoding="utf-8"))
@@ -488,16 +586,26 @@ def test_multi_account() -> None:
     # ----- B) member iteration: skip master/self, gap on assume-fail & identity-mismatch -----
     tmp2 = tempfile.mkdtemp(prefix="ali-ma2-")
     col2 = ce.Collector(ce.parse_args(["--out", tmp2, "--regions", "cn-hangzhou", "--rd-assess-members"]))
-    col2.save("raw/resourcedirectory/get.json", {"data": {"MasterAccountId": "1000", "RootFolderId": "r-1"}})
-    col2.save("raw/identity/caller-identity.json", {"data": {"AccountId": "1000"}})
+    master_id = "1000000000000000"
+    ok_id = "2001000000000001"
+    assume_fail_id = "2002000000000002"
+    mismatch_id = "2003000000000003"
+    error_id = "2004000000000004"
+    invited_id = "2005000000000005"
+    transient_id = "2006000000000006"
+    col2.save("raw/resourcedirectory/get.json",
+              {"data": {"MasterAccountId": master_id, "RootFolderId": "r-1"}})
+    col2.save("raw/identity/caller-identity.json", {"data": {"AccountId": master_id}})
     col2.save("raw/resourcedirectory/accounts.json", {"data": {"Accounts": {"Account": [
-        {"AccountId": "1000", "Status": "CreateSuccess"},   # master -> skipped
-        {"AccountId": "2001", "Status": "CreateSuccess", "DisplayName": "ok"},
-        {"AccountId": "2002", "Status": "CreateSuccess"},   # assume fails
-        {"AccountId": "2003", "Status": "CreateSuccess"},   # identity mismatch
-        {"AccountId": "2004", "Status": "CreateSuccess"},   # raises mid-collection
+        {"AccountId": master_id, "Status": "CreateSuccess"},  # master -> skipped
+        {"AccountId": ok_id, "Status": "CreateSuccess", "DisplayName": "ok"},
+        {"AccountId": assume_fail_id, "Status": "CreateSuccess"},
+        {"AccountId": mismatch_id, "Status": "CreateSuccess"},
+        {"AccountId": error_id, "Status": "CreateSuccess"},
+        {"AccountId": invited_id, "Status": "InviteSuccess"},
+        {"AccountId": transient_id, "Status": "PromoteVerifying"},
     ]}}})
-    col2._assume_role = lambda uid, role: (None if uid == "2002"
+    col2._assume_role = lambda uid, role: (None if uid == assume_fail_id
                                            else {"ALIBABA_CLOUD_ACCESS_KEY_ID": "k",
                                                  "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "s",
                                                  "ALIBABA_CLOUD_SECURITY_TOKEN": "t"})
@@ -507,27 +615,29 @@ def test_multi_account() -> None:
     def fake_run_aliyun(label, product, action, params=None, region=None, sensitive=False):
         scopes_seen.append(col2._scope)
         if action == "GetCallerIdentity":
-            uid = col2._scope.split("/")[-1] if col2._scope else "1000"
-            return {"AccountId": "9999" if uid == "2003" else uid}  # 2003 -> mismatch
-        if col2._scope == "accounts/2004":
+            uid = col2._scope.split("/")[-1] if col2._scope else master_id
+            return {"AccountId": "9999999999999999" if uid == mismatch_id else uid}
+        if col2._scope == f"accounts/{error_id}":
             raise RuntimeError("boom")  # unexpected error must NOT abort the whole scan
         return {}
 
     col2.run_aliyun = fake_run_aliyun  # type: ignore[method-assign]
     col2._collect_members()
     results = {a["accountId"]: a["result"] for a in col2.accounts}
-    check("members: master/self excluded", "1000" not in results)
-    check("members: healthy member assessed", results.get("2001") == "assessed")
-    check("members: assume failure -> not assessed", results.get("2002") == "assume-failed")
-    check("members: identity mismatch caught", results.get("2003") == "identity-mismatch")
-    check("members: per-member error isolated (scan continues)", results.get("2004") == "error")
+    check("members: master/self excluded", master_id not in results)
+    check("members: healthy member assessed", results.get(ok_id) == "assessed")
+    check("members: assume failure -> not assessed", results.get(assume_fail_id) == "assume-failed")
+    check("members: identity mismatch caught", results.get(mismatch_id) == "identity-mismatch")
+    check("members: per-member error isolated (scan continues)", results.get(error_id) == "error")
+    check("members: invited member assessed", results.get(invited_id) == "assessed")
+    check("members: transient status is explicit gap", results.get(transient_id) == "skipped-status")
     reasons = {g.get("reason") for g in col2.coverage_gaps}
     check("members: failures recorded as coverage gaps",
-          {"assume-failed", "identity-mismatch", "collect-error"} <= reasons)
-    # 2001 collected under its own scope; 2002 (assume-failed) never entered a scope;
+          {"assume-failed", "identity-mismatch", "collect-error", "member-status"} <= reasons)
+    # Healthy member collected under its own scope; assume-failed never entered a scope;
     # the scope is always reset to "" afterward (no cred/scope leakage between members).
-    check("members: healthy member collected under accounts/2001 scope", "accounts/2001" in scopes_seen)
-    check("members: assume-failed member never scoped", "accounts/2002" not in scopes_seen)
+    check("members: healthy member collected under account scope", f"accounts/{ok_id}" in scopes_seen)
+    check("members: assume-failed member never scoped", f"accounts/{assume_fail_id}" not in scopes_seen)
     check("members: scope reset after iteration", col2._scope == "" and col2._cred_env is None)
 
     # ----- C) AssumeRole passes the action guard; writes still rejected -----
@@ -575,19 +685,31 @@ def test_multi_account() -> None:
     colN._collect_members()
     check("master (nested MasterAccountId) excluded from member sweep", colN.accounts == [])
 
+    colZero = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-zero-members-"),
+                                          "--regions", "cn-hangzhou", "--rd-assess-members"]))
+    colZero.save("raw/resourcedirectory/get.json",
+                 {"data": {"MasterAccountId": "5000000000000000"}})
+    colZero.save("raw/identity/caller-identity.json",
+                 {"data": {"AccountId": "5000000000000000"}})
+    colZero.save("raw/resourcedirectory/accounts.json",
+                 {"data": {"Accounts": {"Account": []}}})
+    colZero._collect_members()
+    check("members: zero-member directory is complete, not a coverage gap",
+          colZero.accounts == [] and not colZero.coverage_gaps)
+
     # ----- G) accounts-index.json bridges collector -> report coverage -----
     tmpI = tempfile.mkdtemp(prefix="ali-idx-")
     colI = ce.Collector(ce.parse_args(["--out", tmpI, "--regions", "cn-hangzhou", "--rd-assess-members"]))
     colI.save("raw/identity/caller-identity.json", {"data": {"AccountId": "1000"}})
     colI.save("raw/resourcedirectory/accounts.json", {"data": {"Accounts": {"Account": [
-        {"AccountId": "1000"}, {"AccountId": "2001"}, {"AccountId": "2002"}, {"AccountId": "2003"}]}}})
+        {"AccountId": "2001"}, {"AccountId": "2002"}, {"AccountId": "2003"}]}}})
     colI.accounts = [{"accountId": "2001", "result": "assessed"},
                      {"accountId": "2002", "result": "assume-failed"},
                      {"accountId": "2003", "result": "identity-mismatch"}]
     colI._finalize()
     idx = json.loads((pathlib.Path(tmpI) / "accounts-index.json").read_text(encoding="utf-8"))
     hint = idx["reportCoverageHint"]
-    check("index: accountsTotal from directory", hint["accountsTotal"] == 4)
+    check("index: accountsTotal includes management + directory members", hint["accountsTotal"] == 4)
     check("index: assessed = management + assessed members", hint["accountsAssessed"] == 2)
     check("index: unassessed members listed", set(hint["unassessedAccounts"]) == {"2002", "2003"})
 
@@ -618,6 +740,44 @@ def test_multi_account() -> None:
     finally:
         ce.subprocess.run = orig
     check("perm: EntityNotExist is NOT a permission gap (service simply off)", colE._perm_denied == {})
+
+    # Any other failed read is unassessed and must return None rather than a
+    # JSON-looking error payload that downstream code could misread as evidence.
+    tmpF = tempfile.mkdtemp(prefix="ali-failclosed-")
+    colF = ce.Collector(ce.parse_args(["--out", tmpF, "--regions", "cn-hangzhou"]))
+    seen_cmd: list[str] = []
+    ce.subprocess.run = lambda cmd, **k: (seen_cmd.extend(cmd), types.SimpleNamespace(
+        returncode=1, stdout='{"Code":"InternalError"}', stderr="InternalError: backend failed"))[1]
+    try:
+        failed_data = colF.run_aliyun("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances")
+    finally:
+        ce.subprocess.run = orig
+    check("fail-closed: failed API returns None", failed_data is None)
+    check("fail-closed: generic API failure is coverage gap",
+          any(g.get("reason") == "api-error" for g in colF.coverage_gaps))
+    check("deterministic output: every aliyun call requests JSON", "--output" in seen_cmd and "json" in seen_cmd)
+
+    tmpZ = tempfile.mkdtemp(prefix="ali-empty-")
+    colZ = ce.Collector(ce.parse_args(["--out", tmpZ, "--regions", "cn-hangzhou"]))
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    try:
+        empty_data = colZ.run_aliyun("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances")
+    finally:
+        ce.subprocess.run = orig
+    check("fail-closed: empty success output returns None", empty_data is None)
+    check("fail-closed: empty success output is coverage gap",
+          any(g.get("reason") == "empty-json-output" for g in colZ.coverage_gaps))
+
+    tmpO = tempfile.mkdtemp(prefix="ali-oserror-")
+    colO = ce.Collector(ce.parse_args(["--out", tmpO, "--regions", "cn-hangzhou"]))
+    ce.subprocess.run = lambda *a, **k: (_ for _ in ()).throw(OSError("exec format"))
+    try:
+        os_error_data = colO.run_aliyun("ecs/instances/cn-hangzhou", "ecs", "DescribeInstances")
+    finally:
+        ce.subprocess.run = orig
+    check("fail-closed: OS execution error returns None + coverage gap",
+          os_error_data is None
+          and any(g.get("reason") == "cli-execution-error" for g in colO.coverage_gaps))
 
     check("coverage: banner caps long unassessed list", "slice(0,12)" in rr._TEMPLATE and "…他" in rr._TEMPLATE)
 
@@ -658,6 +818,17 @@ def test_multi_account() -> None:
     check("cost-candidates: idle EIPs counted (Available only)", cc["totals"]["idleEips"] == 2)
     check("cost-candidates: unattached disks counted (Available only)", cc["totals"]["unattachedDisks"] == 1)
 
+    # Member-account cost evidence is included in the same rollup.
+    colC.accounts = [{"accountId": "2233445566778899", "result": "assessed", "displayName": "member"}]
+    colC.save("raw/accounts/2233445566778899/vpc/eip-addresses/cn-hangzhou.json",
+              {"data": {"EipAddresses": {"EipAddress": [{"Status": "Available"}]}}})
+    colC.save("raw/accounts/2233445566778899/ecs/disks/cn-hangzhou.json",
+              {"data": {"Disks": {"Disk": [{"Status": "Available"}, {"Status": "Available"}]}}})
+    colC._write_cost_candidates()
+    cc2 = json.loads((pathlib.Path(tmpC) / "cost-candidates.json").read_text(encoding="utf-8"))
+    check("cost-candidates: member evidence included",
+          cc2["totals"] == {"idleEips": 3, "unattachedDisks": 3} and len(cc2["byScope"]) == 2)
+
     # ----- I) cross-account rollup (widespread misconfig view) -----
     tmpl = rr._TEMPLATE
     check("rollup: renderer + panel present", "function renderRollup" in tmpl and 'id="rollupPanel"' in tmpl)
@@ -689,6 +860,14 @@ def test_multi_account() -> None:
     check("cost: savings total", sum(f.get("estimatedMonthlySavings", 0) for f in cs["findings"]) == 57000)
     _, wcsb = rr.normalize({"findings": [{"id": "A", "severity": "Low", "title": "t", "estimatedMonthlySavings": "lots"}]})
     check("cost: non-number savings warns", any("estimatedMonthlySavings" in x for x in wcsb))
+    csn, wcsn = rr.normalize({"findings": [
+        {"id": "A", "severity": "Low", "title": "t", "estimatedMonthlySavings": -1}]})
+    check("cost: negative savings warns + is removed",
+          any("estimatedMonthlySavings" in x for x in wcsn)
+          and "estimatedMonthlySavings" not in csn["findings"][0])
+    _, wcsf = rr.normalize({"findings": [
+        {"id": "A", "severity": "Low", "title": "t", "estimatedMonthlySavings": float("inf")}]})
+    check("cost: non-finite savings warns", any("estimatedMonthlySavings" in x for x in wcsf))
 
 
 def test_deploy_templates() -> None:
@@ -703,6 +882,12 @@ def test_deploy_templates() -> None:
           "ReadOnlyAccess" in tf and 'policy_type = "System"' in tf)
     check("deploy: role grants NO Administrator/write policy", "AdministratorAccess" not in tf)
     check("deploy: role name is configurable (matches --assume-role-name)", "role_name" in tf)
+    check("deploy: variables validate UID/principal/role names", tf.count("validation {") >= 3)
+    check("deploy: destroy is not forceful by default", "force                = true" not in tf)
+    check("deploy: current non-deprecated provider attributes",
+          "assume_role_policy_document" in tf
+          and "alicloud_ram_role.assessment.role_name" in tf
+          and "\n  name                 = var.role_name" not in tf)
 
 
 def test_robustness() -> None:
@@ -719,6 +904,9 @@ def test_robustness() -> None:
     # Weird pagination field types must degrade to "no more pages", not crash.
     check("next: junk TotalCount/PageSize/PageNumber -> None",
           ce._next_page_params({"TotalCount": "NaN", "PageSize": [], "PageNumber": None}, {}) is None)
+    check("normalize: malformed relatedTo object does not crash",
+          any("relatedTo" in w for w in rr.normalize({"findings": [
+              {"id": "A", "severity": "High", "title": "t", "relatedTo": [{}]}]})[1]))
 
     # Regression: _expand_ram_users on a single-user-as-dict used to crash on
     # `users[:max]` (slicing a dict). It must now process the user.

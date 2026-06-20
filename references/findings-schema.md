@@ -77,6 +77,8 @@
   "expected": "private + Block Public Access 有効",     // 任意(推奨)
   "gap": "匿名の読み書きが可能",                         // 任意(推奨)
   "risk": "データ改ざん・暗号化型攻撃・情報漏えい",       // 任意(推奨)
+  "businessImpact": "顧客データ漏えい時の信用毀損・監査不備・緊急対応コスト", // 任意(推奨)
+  "priorityReason": "外部公開かつ匿名書き込み可能。即時閉塞が最も効果的", // 任意(推奨)
   "remediation": "ACLをprivateへ。アカウントレベルBPAを有効化。bucket policyの匿名Allowを削除。", // 任意(推奨)
   "validation": "GetBucketPublicAccessBlock で BlockPublicAccess=true、GetBucketAcl=private", // 任意(推奨)
   "owner": "Platform/Storage",     // 任意
@@ -84,7 +86,7 @@
   "source": "OSS Block Public Access doc", // 任意
   "externalExposure": true,        // 任意(bool)。外部公開ベクタなら true → 先頭サマリに集約
   "estimatedSavings": "",          // 任意。costのみ。表示用テキスト。例 "¥約12,000/月"
-  "estimatedMonthlySavings": 12000, // 任意。costのみ。数値(月額)。レポートが合算し「推定削減額(合計)」を表示。report.currency が単位表示
+  "estimatedMonthlySavings": 12000, // 任意。costのみ。0以上の有限数(月額)。レポートが合算し「推定削減額(合計)」と年換算を表示。report.currency が単位表示
   "tags": ["oss", "anonymous-write"], // 任意(文字列配列)
   "relatedTo": ["EXPOSURE-003", "CP-001"], // 任意。関連finding ID配列(複合リスク/attack path)。HTMLで相互リンク化
   "references": [                  // 任意。関連リンク(配列)
@@ -105,7 +107,8 @@ HTMLレポート上で各findingに付く、レビュアー編集用フィール
 
 - トップレベルに `findings`(配列)が必須。`report` は無ければ既定で補完。
 - 各findingに `id`・`severity`・`title` が必須。`severity` は5種のいずれか(未知値は `Info` 扱い+警告)。
-- `id` は重複不可、かつ `[A-Za-z0-9._:-]` 推奨(DOM id・`#f-<id>` ディープリンク・localStorageキーに使うため)。
+- `id` は重複不可、128文字以内、かつ `[A-Za-z0-9._:-]` 推奨(DOM id・`#f-<id>` ディープリンク・localStorageキーに使うため)。非strict時の重複は状態衝突を避けるため `-dupN` 付きに補正されるが、入力側で一意にする。
+- `coverage.accountsAssessed` / `accountsTotal` と `estimatedMonthlySavings` は負数不可。`estimatedMonthlySavings` は `NaN` / `Infinity` も不可。
 - `pillar`(security|cost|best-practice)・`confidence`(High|Medium|Low)は enum 検証(未知値は警告、confidenceは大文字小文字を正規化)。
 - `externalExposure` は真偽値、`references` は各要素に `url` 必須、`relatedTo`/`tags` は文字列配列。`relatedTo` の参照先が存在しなければ「リンク切れ」警告。
 - 文字列はすべてプレーンテキストとして扱い、HTMLとして解釈しない(XSS対策)。

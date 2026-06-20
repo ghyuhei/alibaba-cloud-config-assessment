@@ -146,13 +146,13 @@ OSSは `aliyun <product>` のRPC形式ではなく、`ossutil` 2.xで確認す�
 ossutil version                                     # コレクタは2.2.1以上・3.0未満を要求
 ossutil ls                                          # バケット一覧(確認済)
 ossutil stat oss://<bucket>                         # バケットメタデータ(ACL含む。確認済: stat)
-ossutil api get-public-access-block                 # アカウントレベルBPA
-ossutil api get-bucket-policy --bucket <bucket>     # bucket policy
-ossutil api get-bucket-public-access-block --bucket <bucket>  # バケットレベルBPA
-ossutil api get-bucket-encryption --bucket <bucket> # SSE
-ossutil api get-bucket-logging --bucket <bucket>    # アクセスログ
-ossutil api get-bucket-versioning --bucket <bucket> # versioning
-ossutil api get-bucket-lifecycle --bucket <bucket>  # lifecycle/cost
+ossutil api get-public-access-block --output-format json
+ossutil api get-bucket-policy --bucket <bucket> --output-format json
+ossutil api get-bucket-public-access-block --bucket <bucket> --output-format json
+ossutil api get-bucket-encryption --bucket <bucket> --output-format json
+ossutil api get-bucket-logging --bucket <bucket> --output-format json
+ossutil api get-bucket-versioning --bucket <bucket> --output-format json
+ossutil api get-bucket-lifecycle --bucket <bucket> --output-format json
 ```
 
 読み解き:

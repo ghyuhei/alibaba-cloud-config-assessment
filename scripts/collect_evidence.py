@@ -110,6 +110,16 @@ OSSUTIL_EXPECTED_ABSENCE_RE = re.compile(
 )
 OSSUTIL_VERSION_RE = re.compile(r"\b([0-9]+)\.([0-9]+)\.([0-9]+)\b")
 MIN_OSSUTIL_VERSION = (2, 2, 1)
+# Credential env vars that ossutil could resolve INSTEAD of the OSS_* member
+# session; stripped from the member-OSS subprocess env to prevent cross-account
+# misattribution (OSS has no per-call identity check like the RPC path).
+_COMPETING_CRED_ENV = (
+    "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+    "ALIBABA_CLOUD_SECURITY_TOKEN", "ALIBABA_CLOUD_PROFILE", "ALIBABA_CLOUD_CREDENTIALS_FILE",
+    "ALICLOUD_ACCESS_KEY", "ALICLOUD_SECRET_KEY", "ALICLOUD_SECURITY_TOKEN",
+    "ALICLOUD_ACCESS_KEY_ID", "ALICLOUD_ACCESS_KEY_SECRET",
+    "OSS_CONFIG_FILE", "OSSUTIL_CONFIG_FILE",
+)
 
 
 def is_read_only_action(action: str) -> bool:
@@ -135,9 +145,9 @@ def is_allowed_ossutil_args(args: list[str]) -> bool:
         return True
     if len(args) == 2 and args[0] == "stat":
         return bool(args[1].startswith("oss://") and OSS_BUCKET_RE.fullmatch(args[1][6:]))
-    if args == ["api", "get-public-access-block"]:
+    if args == ["api", "get-public-access-block", "--output-format", "json"]:
         return True
-    if len(args) == 4 and args[:3] in (
+    if len(args) == 6 and args[:3] in (
         ["api", "get-bucket-policy", "--bucket"],
         ["api", "get-bucket-public-access-block", "--bucket"],
         ["api", "get-bucket-encryption", "--bucket"],
@@ -145,8 +155,19 @@ def is_allowed_ossutil_args(args: list[str]) -> bool:
         ["api", "get-bucket-versioning", "--bucket"],
         ["api", "get-bucket-lifecycle", "--bucket"],
     ):
-        return bool(OSS_BUCKET_RE.fullmatch(args[3]))
+        return bool(OSS_BUCKET_RE.fullmatch(args[3])) and args[4:] == ["--output-format", "json"]
     return False
+
+
+def parse_ossutil_version(text: str) -> tuple[int, int, int] | None:
+    """Extract the ossutil semantic version without mistaking a Go runtime
+    version in the same output for the tool version."""
+    specific = re.search(
+        r"(?i)\bossutil(?:\s+version)?(?:\s*[:=])?\s*v?([0-9]+)\.([0-9]+)\.([0-9]+)\b",
+        text,
+    )
+    match = specific or OSSUTIL_VERSION_RE.search(text)
+    return tuple(map(int, match.groups())) if match else None
 
 
 def safe_path_part(part: str) -> str:
@@ -988,16 +1009,16 @@ class Collector:
         if self.args.dry_run:
             note["plannedCommands"] = ([] if use_assumed_credentials else
                                        ["aliyun sts GetCallerIdentity --output json (caller before ossutil)"]) + [
-                f"{tool} api get-public-access-block",
                 f"{tool} version (require >= {'.'.join(map(str, MIN_OSSUTIL_VERSION))})",
+                f"{tool} api get-public-access-block --output-format json",
                 f"{tool} ls -s",
                 f"{tool} stat oss://<bucket> (per bucket)",
-                f"{tool} api get-bucket-policy --bucket <bucket> (per bucket)",
-                f"{tool} api get-bucket-public-access-block --bucket <bucket> (per bucket)",
-                f"{tool} api get-bucket-encryption --bucket <bucket> (per bucket)",
-                f"{tool} api get-bucket-logging --bucket <bucket> (per bucket)",
-                f"{tool} api get-bucket-versioning --bucket <bucket> (per bucket)",
-                f"{tool} api get-bucket-lifecycle --bucket <bucket> (per bucket)",
+                f"{tool} api get-bucket-policy --bucket <bucket> --output-format json",
+                f"{tool} api get-bucket-public-access-block --bucket <bucket> --output-format json",
+                f"{tool} api get-bucket-encryption --bucket <bucket> --output-format json",
+                f"{tool} api get-bucket-logging --bucket <bucket> --output-format json",
+                f"{tool} api get-bucket-versioning --bucket <bucket> --output-format json",
+                f"{tool} api get-bucket-lifecycle --bucket <bucket> --output-format json",
             ]
             self.save(self._oss_raw("_plan"), note)
             return
@@ -1011,8 +1032,7 @@ class Collector:
             })
             return
         version_output = run_one("oss/version", ["version"])
-        version_match = OSSUTIL_VERSION_RE.search(version_output or "")
-        version = tuple(map(int, version_match.groups())) if version_match else None
+        version = parse_ossutil_version(version_output or "")
         if version is None or version < MIN_OSSUTIL_VERSION or version[0] != 2:
             note["status"] = "unsupported ossutil version"
             note["detectedVersion"] = ".".join(map(str, version)) if version else None
@@ -1024,7 +1044,10 @@ class Collector:
                           "for the audited policy and Block Public Access commands.",
             })
             return
-        run_one("oss/public-access-block", ["api", "get-public-access-block"])
+        run_one(
+            "oss/public-access-block",
+            ["api", "get-public-access-block", "--output-format", "json"],
+        )
         listing = run_one("oss/ls", ["ls", "-s"])
         note["status"] = "collected" if listing is not None else "collection failed"
         self.save(self._oss_raw("_plan"), note)
@@ -1052,26 +1075,30 @@ class Collector:
             })
         for bucket in buckets[: self.args.max_oss_buckets]:
             run_one(f"oss/stat/{bucket}", ["stat", f"oss://{bucket}"])
-            run_one(f"oss/policy/{bucket}", ["api", "get-bucket-policy", "--bucket", bucket])
+            run_one(
+                f"oss/policy/{bucket}",
+                ["api", "get-bucket-policy", "--bucket", bucket, "--output-format", "json"],
+            )
             run_one(
                 f"oss/public-access-block/{bucket}",
-                ["api", "get-bucket-public-access-block", "--bucket", bucket],
+                ["api", "get-bucket-public-access-block", "--bucket", bucket,
+                 "--output-format", "json"],
             )
             run_one(
                 f"oss/encryption/{bucket}",
-                ["api", "get-bucket-encryption", "--bucket", bucket],
+                ["api", "get-bucket-encryption", "--bucket", bucket, "--output-format", "json"],
             )
             run_one(
                 f"oss/logging/{bucket}",
-                ["api", "get-bucket-logging", "--bucket", bucket],
+                ["api", "get-bucket-logging", "--bucket", bucket, "--output-format", "json"],
             )
             run_one(
                 f"oss/versioning/{bucket}",
-                ["api", "get-bucket-versioning", "--bucket", bucket],
+                ["api", "get-bucket-versioning", "--bucket", bucket, "--output-format", "json"],
             )
             run_one(
                 f"oss/lifecycle/{bucket}",
-                ["api", "get-bucket-lifecycle", "--bucket", bucket],
+                ["api", "get-bucket-lifecycle", "--bucket", bucket, "--output-format", "json"],
             )
 
     def _oss_raw(self, name: str) -> str:
@@ -1095,6 +1122,12 @@ class Collector:
             if not self._cred_env:
                 raise ValueError("assumed OSS collection requires verified temporary credentials")
             env = os.environ.copy()
+            # Remove any COMPETING credential env vars inherited from the operator's
+            # shell so ossutil cannot silently resolve a different (e.g. management)
+            # account and misattribute this member's OSS evidence. OSS has no
+            # per-call identity check like the RPC path, so this is the safeguard.
+            for var in _COMPETING_CRED_ENV:
+                env.pop(var, None)
             env.update({
                 "OSS_ACCESS_KEY_ID": self._cred_env["ALIBABA_CLOUD_ACCESS_KEY_ID"],
                 "OSS_ACCESS_KEY_SECRET": self._cred_env["ALIBABA_CLOUD_ACCESS_KEY_SECRET"],

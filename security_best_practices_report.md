@@ -18,7 +18,7 @@ organization-specific policy.
 
 ### SEC-001 - High - Failed reads could look like empty evidence
 
-- Location: `scripts/collect_evidence.py:267`
+- Location: `scripts/collect_evidence.py:307`
 - Impact: API errors, empty output, timeout, or a missing CLI could create a
   false-negative assessment.
 - Fix: force JSON output; return no evidence on failure; record scoped coverage
@@ -28,7 +28,7 @@ organization-specific policy.
 
 ### SEC-002 - High - ossutil command guard was too broad
 
-- Location: `scripts/collect_evidence.py:109`, `scripts/collect_evidence.py:987`
+- Location: `scripts/collect_evidence.py:130`, `scripts/collect_evidence.py:1105`
 - Impact: validating only a subcommand name could admit a mutating method such
   as a bucket-policy write if a future call site passed unsafe arguments.
 - Fix: allow only exact read-only argument shapes and validated OSS bucket names.
@@ -36,7 +36,7 @@ organization-specific policy.
 
 ### SEC-003 - High - Presentational masking had disclosure paths
 
-- Location: `scripts/render_report.py:656`, `scripts/render_report.py:1060`
+- Location: `scripts/render_report.py:675`, `scripts/render_report.py:1055`
 - Impact: account IDs, public IPs, finding IDs, review owner/comment values,
   output names, and copied links could remain visible after enabling masking.
 - Fix: redraw every sensitive view, make review fields read-only while masked,
@@ -46,7 +46,8 @@ organization-specific policy.
 
 ### SEC-004 - High - Browser report hardening gaps
 
-- Location: `scripts/render_report.py:366`, `scripts/render_report.py:445`
+- Location: `scripts/render_report.py:452`, `scripts/render_report.py:1029`,
+  `scripts/render_report.py:1074`
 - Impact: an inline-script CSP exception, malformed imported state, and
   whitespace-prefixed spreadsheet formulas increased the report attack surface.
 - Fix: pin the executable script with a generated SHA-256 CSP hash; retain
@@ -57,7 +58,8 @@ organization-specific policy.
 
 ### SEC-005 - High - Member OSS collection used an unproven CLI contract
 
-- Location: `scripts/collect_evidence.py` OSS collection helpers
+- Location: `scripts/collect_evidence.py:94`,
+  `scripts/collect_evidence.py:965`, `scripts/collect_evidence.py:1105`
 - Impact: treating the legacy `aliyun oss` bridge as ossutil 2.x and passing
   `ALIBABA_CLOUD_*` variables could silently assess the wrong account or miss
   public buckets while claiming complete cross-account coverage.
@@ -71,7 +73,7 @@ organization-specific policy.
 
 ### REL-001 - High - Incomplete estate coverage could be understated
 
-- Location: `scripts/collect_evidence.py:430`, `scripts/collect_evidence.py:565`
+- Location: `scripts/collect_evidence.py:466`, `scripts/collect_evidence.py:602`
 - Impact: pagination stalls, RDS token pagination, invited members, account
   limits, transient member status, or malformed IDs could omit risky resources.
 - Fix: support NextToken, Marker/NextMarker, TotalCount/TotalRecordCount;
@@ -82,7 +84,8 @@ organization-specific policy.
 
 ### REL-002 - Medium - Report input contract was under-validated
 
-- Location: `scripts/render_report.py:165`, `references/findings.schema.json`
+- Location: `scripts/render_report.py:165`,
+  `references/findings.schema.json:71`
 - Impact: duplicate/unsafe IDs, malformed arrays, negative/non-finite savings,
   or invalid coverage counts could break workflows or misstate business value.
 - Fix: align runtime checks and JSON Schema; reject non-standard JSON
@@ -90,7 +93,7 @@ organization-specific policy.
 
 ### IAC-001 - High - Deployment defaults could expand blast radius
 
-- Location: `deploy/assessment-role.tf:18`
+- Location: `deploy/assessment-role.tf:19`, `deploy/assessment-role.tf:75`
 - Impact: whole-account trust, forceful destroy behavior, unvalidated inputs,
   and deprecated provider attributes weaken least privilege and predictability.
 - Fix: trust a dedicated principal, validate UID/principal/role names, remove
@@ -107,7 +110,7 @@ organization-specific policy.
 
 ### UX-001 - Medium - Annotated HTML could lose restored state
 
-- Location: `scripts/render_report.py:624`, `scripts/dom_test.js`
+- Location: `scripts/render_report.py:621`, `scripts/dom_test.js:102`
 - Impact: exported status, owner, and comments could fail to load when the
   annotated report was reopened.
 - Fix: place the initial state before executable code, sanitize known entries,

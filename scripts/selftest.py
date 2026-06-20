@@ -290,18 +290,31 @@ def test_collector() -> None:
           ce.is_allowed_ossutil_args(["version"])
           and ce.is_allowed_ossutil_args(["ls", "-s"])
           and ce.is_allowed_ossutil_args(["stat", "oss://bucket-a"])
-          and ce.is_allowed_ossutil_args(["api", "get-public-access-block"])
-          and ce.is_allowed_ossutil_args(["api", "get-bucket-policy", "--bucket", "bucket-a"])
           and ce.is_allowed_ossutil_args(
-              ["api", "get-bucket-public-access-block", "--bucket", "bucket-a"])
-          and ce.is_allowed_ossutil_args(["api", "get-bucket-encryption", "--bucket", "bucket-a"])
-          and ce.is_allowed_ossutil_args(["api", "get-bucket-logging", "--bucket", "bucket-a"])
-          and ce.is_allowed_ossutil_args(["api", "get-bucket-versioning", "--bucket", "bucket-a"])
-          and ce.is_allowed_ossutil_args(["api", "get-bucket-lifecycle", "--bucket", "bucket-a"]))
+              ["api", "get-public-access-block", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-policy", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-public-access-block", "--bucket", "bucket-a",
+               "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-encryption", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-logging", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-versioning", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-lifecycle", "--bucket", "bucket-a", "--output-format", "json"]))
     check("ossutil: mutating/extra forms rejected",
           not ce.is_allowed_ossutil_args(["api", "put-bucket-policy", "--bucket", "bucket-a"])
           and not ce.is_allowed_ossutil_args(["rm", "oss://bucket-a"])
-          and not ce.is_allowed_ossutil_args(["ls", "-s", "--config-file", "unexpected-config"]))
+          and not ce.is_allowed_ossutil_args(["ls", "-s", "--config-file", "unexpected-config"])
+          and not ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-policy", "--bucket", "bucket-a", "--output-format", "yaml"]))
+    check("ossutil: version parser targets tool version",
+          ce.parse_ossutil_version("ossutil version 2.2.1 go1.24.0") == (2, 2, 1)
+          and ce.parse_ossutil_version("2.3.0") == (2, 3, 0)
+          and ce.parse_ossutil_version("unknown") is None)
 
     all_steps = ce.GLOBAL_STEPS + ce.RD_MEMBER_STEPS + ce.REGIONAL_STEPS
     check("registry: all actions read-only", all(ce.is_read_only_action(s["action"]) for s in all_steps))
@@ -349,11 +362,17 @@ def test_collector() -> None:
     _orig_which = ce.shutil.which
     ce.subprocess.run = _fake_oss
     ce.shutil.which = lambda binary: "/usr/bin/" + binary  # pretend ossutil is on PATH
+    # Simulate an operator shell that already authenticates the MANAGEMENT account
+    # via env vars — these must NOT leak into the member OSS subprocess.
+    os.environ["ALIBABA_CLOUD_ACCESS_KEY_ID"] = "MGMT-COMPETING-KEY"
+    os.environ["ALICLOUD_ACCESS_KEY"] = "MGMT-COMPETING-2"
     try:
         col_oss._collect_oss(use_assumed_credentials=True)
     finally:
         ce.subprocess.run = _orig
         ce.shutil.which = _orig_which
+        os.environ.pop("ALIBABA_CLOUD_ACCESS_KEY_ID", None)
+        os.environ.pop("ALICLOUD_ACCESS_KEY", None)
     check("member-oss: uses ossutil ls", any(c[:2] == ["ossutil", "ls"] for c, _ in oss_calls))
     check("member-oss: validates supported ossutil version",
           any(c[:2] == ["ossutil", "version"] for c, _ in oss_calls))
@@ -375,6 +394,9 @@ def test_collector() -> None:
               for _, kw in oss_calls))
     check("member-oss: deterministic region mapped to OSS env",
           all(kw["env"]["OSS_REGION"] == "cn-hangzhou" for _, kw in oss_calls))
+    check("member-oss: competing management creds stripped (no misattribution)",
+          all("ALIBABA_CLOUD_ACCESS_KEY_ID" not in kw["env"] and "ALICLOUD_ACCESS_KEY" not in kw["env"]
+              for _, kw in oss_calls))
     check("member-oss: secret never on command line",
           all("sekretAKSecret123" not in " ".join(c) for c, _ in oss_calls))
     stat_raw = (pathlib.Path(tmp_oss) / "raw/accounts/2001/oss/stat/member-bucket.json")

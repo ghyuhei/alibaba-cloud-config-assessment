@@ -93,7 +93,7 @@ organization-specific policy.
 
 ### REL-003 - High - MFA evidence could truncate or rely on inference
 
-- Location: `scripts/collect_evidence.py` account-global IMS registry
+- Location: `scripts/collect_evidence.py:185`
 - Impact: a single unpaginated MFA-device response can omit users after the
   first 100 entries. Inferring root MFA, root AccessKeys, or account-wide MFA
   policy from RAM user lists can also produce false assurance.
@@ -105,14 +105,40 @@ organization-specific policy.
 
 ### FIN-001 - Medium - Stopped ECS cost leakage was not surfaced
 
-- Location: `scripts/collect_evidence.py` cost-candidate aggregation
-- Impact: stopped subscription instances and PAYG instances in
-  `KeepCharging` mode can continue incurring spend without appearing in the
-  automated optimization candidate set.
+- Location: `scripts/collect_evidence.py:1213`,
+  `scripts/collect_evidence.py:1383`
+- Impact: stopped subscription instances can consume paid commitment or renew
+  unused capacity, while PAYG instances in `KeepCharging` mode continue billing,
+  without appearing in the automated optimization candidate set.
 - Fix: aggregate `stoppedBilledEcs` by account and region, while explicitly
   treating it as a review candidate rather than proof that deletion is safe.
 - Verification: tests distinguish PrePaid, PAYG KeepCharging, PAYG
   StopCharging, and running instances.
+
+### REL-004 - High - Empty ECS inventory could hide denied access
+
+- Location: `scripts/collect_evidence.py:323`,
+  `scripts/collect_evidence.py:463`, `scripts/collect_evidence.py:611`
+- Impact: Alibaba Cloud documents that `DescribeInstances` can return an empty
+  list when the RAM user or role lacks permission. Treating that response as a
+  valid zero-instance account creates a false-negative exposure and cost review.
+- Fix: when the inventory is empty, run the documented `DryRun=true`
+  authorization probe. Accept `DryRunOperation` as positive authorization
+  evidence; record every other failure as a coverage gap.
+- Verification: the self-test simulates the CLI error contract and asserts that
+  only `DryRunOperation` is accepted without an error or coverage gap.
+
+### REL-005 - Medium - Zero-candidate runs could retain stale cost evidence
+
+- Location: `scripts/collect_evidence.py:1184`,
+  `scripts/collect_evidence.py:1251`
+- Impact: reusing an output directory after resources were remediated could
+  leave the prior non-zero `cost-candidates.json`, overstating savings and
+  directing operators to resources that are no longer candidates.
+- Fix: always overwrite the artifact with current totals, including all-zero
+  results.
+- Verification: the self-test seeds a stale artifact and confirms that a
+  zero-candidate run replaces it.
 
 ### IAC-001 - High - Deployment defaults could expand blast radius
 
@@ -156,7 +182,9 @@ organization-specific policy.
 
 ## Verification Evidence
 
-- Offline self-test: 246 checks passed with jsdom real-DOM execution.
+- Offline self-test: 277 checks passed with jsdom real-DOM execution, including
+  the new ECS authorization-probe, stale cost-artifact, and RDS TDE
+  encryption-at-rest paths. CI remains the required jsdom-backed execution gate.
 - `ruff check scripts/`: passed.
 - `bandit -r scripts/ -ll`: no Medium/High findings.
 - Python byte compilation and JavaScript syntax check: passed.

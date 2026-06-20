@@ -132,8 +132,8 @@ aliyun vpc DescribeNatGateways --RegionId <r>                                 # 
 aliyun rds DescribeDBInstances --RegionId <r>                                 # 確認済
 aliyun rds DescribeDBInstanceIPArrayList --DBInstanceId <id>                  # 確認済(コレクタが各RDSで収集): ホワイトリスト Items.DBInstanceIPArray[].SecurityIPList(0.0.0.0/0検出)
 aliyun rds DescribeDBInstanceNetInfo --DBInstanceId <id>                      # 要確認: 公網/内網エンドポイント
-aliyun rds DescribeDBInstanceSSL --DBInstanceId <id>                          # 要確認
-aliyun rds DescribeDBInstanceTDE --DBInstanceId <id>                          # 要確認
+aliyun rds DescribeDBInstanceSSL --DBInstanceId <id>                          # 要確認: SSL/TLS(in-transit暗号化)
+aliyun rds DescribeDBInstanceTDE --DBInstanceId <id>                          # 確認済(コレクタが各RDSで収集): TDEStatus=Enabled/Disabled(保管時暗号化)
 # Redis / Tair
 aliyun r-kvstore DescribeInstances --RegionId <r>                             # 確認済
 aliyun r-kvstore DescribeSecurityIps --InstanceId <id>                        # 確認済(コレクタが各Redisで収集): ホワイトリスト SecurityIPList(0.0.0.0/0検出)
@@ -216,11 +216,14 @@ Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数�
 - `coverageGaps` が空でない限り、その範囲は `EVIDENCE-*` finding にして網羅性を明示する。手動で確認するなら以下:
 
 ```bash
-# PageNumber 方式(ECS/VPC/SLB/RDS/Redis/KMS): TotalCount まで PageNumber を増やす
+# NextToken方式(ECS)。空一覧時はDryRunOperationが返ることを権限プローブにする
 aliyun ecs DescribeInstances --RegionId <r> --MaxResults 100 --NextToken <token>
-# NextToken 方式(ALB/NLB/Config/ResourceManager): 応答の NextToken を渡す
+aliyun ecs DescribeInstances --RegionId <r> --MaxResults 1 --DryRun true
+# NextToken方式(ALB/NLB/RDS/Config/ResourceManager): 応答のNextTokenを渡す
 aliyun alb ListLoadBalancers --RegionId <r> --MaxResults 100 --NextToken <token>
 aliyun rds DescribeDBInstances --RegionId <r> --MaxResults 100 --NextToken <token>
+# PageNumber方式(VPC/SLB/Redis/KMS等): TotalCountまでPageNumberを増やす
+aliyun vpc DescribeEipAddresses --RegionId <r> --PageSize 100 --PageNumber 2
 # Marker 方式(RAM/IMS): IsTruncated=true の間 Marker を渡す
 aliyun ram ListUsers --Marker <marker>
 ```

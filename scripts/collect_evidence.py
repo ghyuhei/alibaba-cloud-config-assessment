@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -78,13 +78,17 @@ RETRYABLE_RE = re.compile(
 # resource/service genuinely is not configured.
 PERMISSION_DENIED_RE = re.compile(
     r"Forbidden|NoPermission|AccessDenied|NotAuthorized|InvalidAccessKeyId|"
-    r"\bUnauthorized\b|STS\.Forbidden|Forbidden\.RAM",
+    r"\bUnauthorized(?:Operation)?\b|STS\.Forbidden|Forbidden\.RAM",
     re.IGNORECASE,
 )
 EXPECTED_ABSENCE_RE = re.compile(
     r"EntityNotExist\.(?:ResourceDirectory|Service)|resource directory .* not enabled",
     re.IGNORECASE,
 )
+# DescribeInstances can return an empty list when the caller lacks permission.
+# Its documented DryRun=true behavior returns this error only after validation
+# and authorization succeed.
+DRY_RUN_AUTHORIZED_RE = re.compile(r"\bDryRunOperation\b", re.IGNORECASE)
 ROLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$")
 ROLE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9.@_-]{2,64}$")
 ACCOUNT_ID_RE = re.compile(r"^[0-9]{16,20}$")
@@ -318,7 +322,8 @@ class Collector:
     # ----- command execution ---------------------------------------------
     def run_aliyun(self, label: str, product: str, action: str,
                    params: dict[str, Any] | None = None, region: str | None = None,
-                   sensitive: bool = False) -> Any:
+                   sensitive: bool = False,
+                   expected_error: re.Pattern[str] | None = None) -> Any:
         if not is_allowed_action(action):
             raise ValueError(f"refusing non-read-only action: {product} {action}")
         params = dict(params or {})
@@ -398,13 +403,21 @@ class Collector:
             break
 
         stdout = proc.stdout or ""
+        stderr = (proc.stderr or "").strip()
+        expected_error_match = (
+            proc.returncode != 0
+            and expected_error is not None
+            and bool(expected_error.search(stdout + "\n" + stderr))
+        )
         record["returncode"] = proc.returncode
         record["attempts"] = attempts
-        record["stderr"] = self._scrub_secrets((proc.stderr or "").strip()[:4000])
+        record["stderr"] = self._scrub_secrets(stderr[:4000])
 
         data: Any = {}
         output_error: str | None = None
-        if stdout.strip():
+        if expected_error_match:
+            record["expectedError"] = expected_error.pattern
+        elif stdout.strip():
             try:
                 data = json.loads(stdout)
             except json.JSONDecodeError:
@@ -413,8 +426,8 @@ class Collector:
         else:
             output_error = "empty-json-output"
 
-        record["ok"] = proc.returncode == 0 and output_error is None
-        if proc.returncode != 0:
+        record["ok"] = expected_error_match or (proc.returncode == 0 and output_error is None)
+        if proc.returncode != 0 and not expected_error_match:
             record["error"] = f"aliyun exited with status {proc.returncode}"
         elif output_error:
             record["error"] = output_error
@@ -446,6 +459,23 @@ class Collector:
                 })
         self._save_record(label, record)
         return data if record["ok"] else None
+
+    def _probe_empty_ecs_inventory_permission(self, region: str) -> None:
+        """Disambiguate an empty ECS inventory from silent permission denial.
+
+        Alibaba Cloud documents that DescribeInstances may return an empty list
+        for an unauthorized RAM identity. DryRunOperation proves that request
+        validation and authorization succeeded without changing resources.
+        Any other failure is recorded as a coverage gap by run_aliyun.
+        """
+        self.run_aliyun(
+            f"ecs/instances-permission-probe/{region}",
+            "ecs",
+            "DescribeInstances",
+            {"DryRun": "true", "MaxResults": 1},
+            region=region,
+            expected_error=DRY_RUN_AUTHORIZED_RE,
+        )
 
     def _scrub_secrets(self, text: str) -> str:
         """Defense-in-depth: redact the EXACT active assumed-session secret/token
@@ -578,7 +608,9 @@ class Collector:
             for step in REGIONAL_STEPS:
                 data = self.run_step(step, region=region)
                 key = (step["product"], step["action"])
-                if key == ("ecs", "DescribeSecurityGroups"):
+                if key == ("ecs", "DescribeInstances") and data == []:
+                    self._probe_empty_ecs_inventory_permission(region)
+                elif key == ("ecs", "DescribeSecurityGroups"):
                     if not self.args.dry_run:
                         self._expand_security_groups(region, data)
                     elif is_management:
@@ -588,8 +620,9 @@ class Collector:
                     if not self.args.dry_run:
                         self._expand_db_whitelists(region, data, "rds")
                     elif is_management:
-                        self.commands.append({"note": f"dynamic: DescribeDBInstanceIPArrayList per RDS in {region} "
-                                                      "(0.0.0.0/0 public-DB detection; bounded by --max-db-instances)"})
+                        self.commands.append({"note": f"dynamic: DescribeDBInstanceIPArrayList + DescribeDBInstanceTDE "
+                                                      f"per RDS in {region} (0.0.0.0/0 public-DB + encryption-at-rest "
+                                                      "detection; bounded by --max-db-instances)"})
                 elif key == ("r-kvstore", "DescribeInstances"):
                     if not self.args.dry_run:
                         self._expand_db_whitelists(region, data, "redis")
@@ -872,6 +905,11 @@ class Collector:
                 })
                 continue
             self.run_aliyun(f"{base}/{region}/{db_id}", product, action, {id_field: db_id}, region=region)
+            if kind == "rds":
+                # Encryption at rest: TDEStatus=Disabled on a production DB is a
+                # data-protection / compliance gap. Verified read-only API.
+                self.run_aliyun(f"rds/tde/{region}/{db_id}", "rds", "DescribeDBInstanceTDE",
+                                {"DBInstanceId": db_id}, region=region)
 
     def _capture_cli_meta(self) -> None:
         if self.args.dry_run or shutil.which("aliyun") is None:
@@ -1150,11 +1188,13 @@ class Collector:
         return stdout
 
     def _write_cost_candidates(self) -> None:
-        """Auto-surface obvious cost-reduction candidates (idle EIPs / unattached
-        disks) from already-collected data, so COST-* findings with a numeric
-        estimatedMonthlySavings can be created and totaled in the report. Covers
-        both the management/current scope and assessed members under
-        raw/accounts/<uid>/."""
+        """Write current cost-reduction candidates from collected evidence.
+
+        Always overwrite the artifact, including when every count is zero, so a
+        reused output directory cannot retain stale candidates from a prior run.
+        Covers the management/current scope and assessed members under
+        raw/accounts/<uid>/.
+        """
         if self.args.dry_run:
             return
         identity = self._load_raw("identity/caller-identity")
@@ -1214,17 +1254,16 @@ class Collector:
             idle_eips += scope_eips
             unattached_disks += scope_disks
             stopped_billed_ecs += scope_ecs
-        if idle_eips or unattached_disks or stopped_billed_ecs:
-            self.save("cost-candidates.json", {
-                "scope": "resource-directory" if len(scopes) > 1 else "management/current account",
-                "totals": {"idleEips": idle_eips, "unattachedDisks": unattached_disks,
-                           "stoppedBilledEcs": stopped_billed_ecs},
-                "byRegion": by_region,
-                "byScope": by_scope,
-                "hint": "Create COST-* findings with estimatedMonthlySavings (number) and report.currency "
-                        "so the report totals monthly and annualized savings. Verify amounts with BSS before asserting. "
-                        "Idle EIP / unattached disk / stopped-but-billed ECS は owner・用途・固定IP依存を確認してから削減提案する。",
-            })
+        self.save("cost-candidates.json", {
+            "scope": "resource-directory" if len(scopes) > 1 else "management/current account",
+            "totals": {"idleEips": idle_eips, "unattachedDisks": unattached_disks,
+                       "stoppedBilledEcs": stopped_billed_ecs},
+            "byRegion": by_region,
+            "byScope": by_scope,
+            "hint": "Create COST-* findings with estimatedMonthlySavings (number) and report.currency "
+                    "so the report totals monthly and annualized savings. Verify amounts with BSS before asserting. "
+                    "Idle EIP / unattached disk / stopped-but-billed ECS は owner・用途・固定IP依存を確認してから削減提案する。",
+        })
 
     # ----- finalize -------------------------------------------------------
     def _finalize(self) -> None:

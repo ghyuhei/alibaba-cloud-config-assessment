@@ -31,7 +31,7 @@
 - インパクト: インスタンス時間・LCU/CU課金。
 - 注意: 切替待機・DR用の可能性。
 
-### COST-04: 停止課金中のECS(包年包月)
+### COST-04: 停止中でも課金対象のECS
 - 検知: `Status=Stopped` かつsubscription(`InstanceChargeType=PrePaid`)、
   またはPAYG標準停止(`StoppedMode=KeepCharging`)。PAYGの
   `StoppedMode=StopCharging` は計算資源の課金停止状態なので同一扱いにしない。

@@ -296,6 +296,10 @@ class Collector:
         parts = [safe_path_part(p) for p in (scope + label).split("/") if p] or ["command"]
         return self.raw.joinpath(*parts[:-1], f"{parts[-1]}.json")
 
+    def _save_record(self, label: str, record: Any) -> None:
+        """Persist a per-call evidence record at its scope-aware raw/ path."""
+        self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+
     def add_coverage_gap(self, gap: dict[str, Any], scope: str | None = None) -> None:
         """Record an incomplete read with explicit account/organization scope."""
         item = dict(gap)
@@ -332,7 +336,7 @@ class Collector:
         if self.args.dry_run:
             record.update({"dryRun": True, "ok": None})
             self.commands.append({"label": label, "cmd": cmd, "region": region, "dryRun": True})
-            self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+            self._save_record(label, record)
             return None
 
         proc = None
@@ -431,7 +435,7 @@ class Collector:
                     "detail": "aliyun returned no usable JSON. The result is unusable for deterministic "
                               "assessment and must not be interpreted as an empty/clean result.",
                 })
-        self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+        self._save_record(label, record)
         return data if record["ok"] else None
 
     def _scrub_secrets(self, text: str) -> str:
@@ -450,7 +454,7 @@ class Collector:
         self.commands.append({"label": label, "cmd": record["cmd"], "region": record.get("region"),
                               "ok": False, "error": record.get("error")})
         self.errors.append({"label": label, "error": record.get("error"), "cmd": record["cmd"]})
-        self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+        self._save_record(label, record)
 
     # ----- pagination -----------------------------------------------------
     def run_step(self, step: dict[str, Any], region: str | None = None) -> Any:
@@ -1064,31 +1068,9 @@ class Collector:
             })
         for bucket in buckets[: self.args.max_oss_buckets]:
             run_one(f"oss/stat/{bucket}", ["stat", f"oss://{bucket}"])
-            run_one(
-                f"oss/policy/{bucket}",
-                ["api", "get-bucket-policy", "--bucket", bucket, "--output-format", "json"],
-            )
-            run_one(
-                f"oss/public-access-block/{bucket}",
-                ["api", "get-bucket-public-access-block", "--bucket", bucket,
-                 "--output-format", "json"],
-            )
-            run_one(
-                f"oss/encryption/{bucket}",
-                ["api", "get-bucket-encryption", "--bucket", bucket, "--output-format", "json"],
-            )
-            run_one(
-                f"oss/logging/{bucket}",
-                ["api", "get-bucket-logging", "--bucket", bucket, "--output-format", "json"],
-            )
-            run_one(
-                f"oss/versioning/{bucket}",
-                ["api", "get-bucket-versioning", "--bucket", bucket, "--output-format", "json"],
-            )
-            run_one(
-                f"oss/lifecycle/{bucket}",
-                ["api", "get-bucket-lifecycle", "--bucket", bucket, "--output-format", "json"],
-            )
+            for op in _OSS_BUCKET_API_OPS:
+                run_one(f"oss/{op.removeprefix('get-bucket-')}/{bucket}",
+                        ["api", op, "--bucket", bucket, "--output-format", "json"])
 
     def _oss_raw(self, name: str) -> str:
         """Scope-aware relative path for an OSS evidence file (member scopes land
@@ -1131,7 +1113,7 @@ class Collector:
                                   timeout=self.args.timeout, env=env)
         except (subprocess.TimeoutExpired, OSError) as exc:
             record.update({"ok": False, "error": str(exc)})
-            self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+            self._save_record(label, record)
             self.errors.append({"label": label, "error": str(exc)})
             self.add_coverage_gap({
                 "label": label, "reason": "ossutil-execution-error",
@@ -1147,7 +1129,7 @@ class Collector:
                        "stderr": self._scrub_secrets((proc.stderr or "").strip()[:2000])})
         if expected_absence:
             record["expectedAbsence"] = "optional OSS bucket configuration is not present"
-        self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+        self._save_record(label, record)
         if proc.returncode != 0 and not expected_absence:
             self.errors.append({"label": label, "stderr": record["stderr"]})
             self.add_coverage_gap({

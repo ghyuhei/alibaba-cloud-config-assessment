@@ -3,6 +3,21 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.6.0] - 2026-06-20
+
+### Added - Data protection (encryption at rest)
+- 各RDSインスタンスで `DescribeDBInstanceTDE` を収集し、`TDEStatus=Disabled`
+  (保管時暗号化が無効)を検出する。本番DBの暗号化欠如はコンプライアンス/
+  情報漏えいリスクであり、`DATA-*` / `EXPOSURE-DB-*` finding の根拠にする。
+  読み取り専用APIで、Redis等の非RDS DBには発行しない。
+
+### Changed - Evidence integrity (false-negative prevention)
+- `DescribeInstances` は権限不足でも空一覧を返し得る公式仕様のため、空一覧時に
+  `DryRun=true` の権限プローブを実行する。`DryRunOperation`(認可成功の証跡)
+  以外はcoverage gapとし、「ECSなし」と誤判定しない。
+- `cost-candidates.json` は候補ゼロでも必ず上書きし、同じ出力先を再利用した際に
+  前回の候補が残るstale artifact(削減額の過大表示)を防止する。
+
 ## [1.5.0] - 2026-06-20
 
 ### Added - IMS identity evidence

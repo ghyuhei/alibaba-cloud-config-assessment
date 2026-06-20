@@ -64,6 +64,8 @@ Last reviewed: 2026-06-20
 
 - ECS DescribeInstances (MaxResults / NextToken / StoppedMode):
   https://www.alibabacloud.com/help/en/ecs/developer-reference/api-ecs-2014-05-26-describeinstances
+- ECS economical mode for PAYG/spot instances (StopCharging / KeepCharging):
+  https://www.alibabacloud.com/help/en/ecs/user-guide/economical-mode
 - Security group rules: https://www.alibabacloud.com/help/en/ecs/user-guide/security-group-rules
 - Security groups for different use cases: https://www.alibabacloud.com/help/en/ecs/user-guide/security-groups-for-different-use-cases
 - CLB DescribeLoadBalancers API (AddressType): https://www.alibabacloud.com/help/en/slb/classic-load-balancer/developer-reference/api-slb-2014-05-15-describeloadbalancers

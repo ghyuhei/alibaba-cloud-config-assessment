@@ -692,7 +692,7 @@ def test_multi_account() -> None:
 
     scopes_seen: list[str] = []
 
-    def fake_run_aliyun(label, product, action, params=None, region=None, sensitive=False):
+    def fake_run_aliyun(label, product, action, params=None, region=None, sensitive=False, expected_error=None):
         scopes_seen.append(col2._scope)
         if action == "GetCallerIdentity":
             uid = col2._scope.split("/")[-1] if col2._scope else master_id
@@ -733,7 +733,7 @@ def test_multi_account() -> None:
     col3._cp_targets = ["r-root", "fd-1"]
     seen_targets: list = []
 
-    def fake3(label, product, action, params=None, region=None, sensitive=False):
+    def fake3(label, product, action, params=None, region=None, sensitive=False, expected_error=None):
         if action == "ListControlPolicyAttachmentsForTarget":
             seen_targets.append(params.get("TargetId"))
         return {}
@@ -848,6 +848,23 @@ def test_multi_account() -> None:
     check("fail-closed: empty success output is coverage gap",
           any(g.get("reason") == "empty-json-output" for g in colZ.coverage_gaps))
 
+    # DescribeInstances is unusual: the official contract allows an unauthorized
+    # RAM identity to receive an empty list. DryRunOperation is the positive
+    # authorization signal and must not itself be recorded as an API failure.
+    tmpDP = tempfile.mkdtemp(prefix="ali-dryrun-probe-")
+    colDP = ce.Collector(ce.parse_args(["--out", tmpDP, "--regions", "cn-hangzhou"]))
+    ce.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+        returncode=255, stdout="", stderr="Code: DryRunOperation, Message: Request validation passed")
+    try:
+        colDP._probe_empty_ecs_inventory_permission("cn-hangzhou")
+    finally:
+        ce.subprocess.run = orig
+    probe = json.loads(
+        (pathlib.Path(tmpDP) / "raw/ecs/instances-permission-probe/cn-hangzhou.json").read_text())
+    check("ecs auth probe: DryRunOperation is expected success",
+          probe["ok"] is True and "expectedError" in probe)
+    check("ecs auth probe: expected success creates no error/gap",
+          colDP.errors == [] and colDP.coverage_gaps == [])
     tmpO = tempfile.mkdtemp(prefix="ali-oserror-")
     colO = ce.Collector(ce.parse_args(["--out", tmpO, "--regions", "cn-hangzhou"]))
     ce.subprocess.run = lambda *a, **k: (_ for _ in ()).throw(OSError("exec format"))
@@ -870,8 +887,11 @@ def test_multi_account() -> None:
     colDB._expand_db_whitelists("cn-hangzhou", [{"InstanceId": "r-xyz"}], "redis")
     rds_ids = [p["DBInstanceId"] for a, p in seen_db if a == "DescribeDBInstanceIPArrayList"]
     redis_ids = [p["InstanceId"] for a, p in seen_db if a == "DescribeSecurityIps"]
+    rds_tde = [p["DBInstanceId"] for a, p in seen_db if a == "DescribeDBInstanceTDE"]
     check("db-exposure: RDS IP whitelist fetched per instance", rds_ids == ["rm-abc", "rm-def"])
     check("db-exposure: Redis whitelist fetched per instance", redis_ids == ["r-xyz"])
+    check("db-encryption: RDS TDE status fetched per instance (not Redis)",
+          rds_tde == ["rm-abc", "rm-def"] and not any(a == "DescribeDBInstanceTDE" for a, _ in seen_db if _.get("InstanceId")))
     colDB2 = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(), "--regions", "cn-hangzhou", "--max-db-instances", "1"]))
     colDB2.run_aliyun = lambda *a, **k: {}  # type: ignore[method-assign]
     colDB2._expand_db_whitelists("cn-hangzhou", [{"DBInstanceId": "rm-1"}, {"DBInstanceId": "rm-2"}], "rds")
@@ -904,13 +924,17 @@ def test_multi_account() -> None:
               {"data": {"EipAddresses": {"EipAddress": [{"Status": "Available"}]}}})
     colC.save("raw/accounts/2233445566778899/ecs/disks/cn-hangzhou.json",
               {"data": {"Disks": {"Disk": [{"Status": "Available"}, {"Status": "Available"}]}}})
+    colC.save("raw/accounts/2233445566778899/ecs/instances/cn-hangzhou.json",
+              {"data": {"Instances": {"Instance": [
+                  {"Status": "Stopped", "InstanceChargeType": "PostPaid", "StoppedMode": "KeepCharging"}]}}})
     colC._write_cost_candidates()
     cc2 = json.loads((pathlib.Path(tmpC) / "cost-candidates.json").read_text(encoding="utf-8"))
     check("cost-candidates: member evidence included",
-          cc2["totals"] == {"idleEips": 3, "unattachedDisks": 3, "stoppedBilledEcs": 0}
-          and len(cc2["byScope"]) == 2)
+          cc2["totals"] == {"idleEips": 3, "unattachedDisks": 3, "stoppedBilledEcs": 1}
+          and len(cc2["byScope"]) == 2
+          and cc2["byScope"][1]["totals"]["stoppedBilledEcs"] == 1)
 
-    # Stopped-but-billed ECS (pure waste) is surfaced from already-collected data.
+    # Stopped-but-billed ECS is surfaced as a review candidate, not assumed waste.
     check("cost: PrePaid stopped is billed",
           ce._is_stopped_billed_ecs({"Status": "Stopped", "InstanceChargeType": "PrePaid"}))
     check("cost: PAYG KeepCharging stopped is billed",
@@ -929,6 +953,17 @@ def test_multi_account() -> None:
     colE2._write_cost_candidates()
     ccE = json.loads((pathlib.Path(tmpE) / "cost-candidates.json").read_text(encoding="utf-8"))
     check("cost-candidates: stopped-but-billed ECS counted (2 of 4)", ccE["totals"]["stoppedBilledEcs"] == 2)
+
+    # Reusing an output directory must replace, not preserve, old candidates.
+    tmpZero = tempfile.mkdtemp(prefix="ali-cost-zero-")
+    pathlib.Path(tmpZero, "cost-candidates.json").write_text(
+        json.dumps({"totals": {"idleEips": 99}}), encoding="utf-8")
+    colZero = ce.Collector(ce.parse_args(["--out", tmpZero, "--regions", "cn-hangzhou"]))
+    colZero._write_cost_candidates()
+    ccZero = json.loads((pathlib.Path(tmpZero) / "cost-candidates.json").read_text(encoding="utf-8"))
+    check("cost-candidates: zero run overwrites stale artifact",
+          ccZero["totals"] == {"idleEips": 0, "unattachedDisks": 0, "stoppedBilledEcs": 0}
+          and ccZero["byRegion"] == {} and ccZero["byScope"] == [])
 
     # ----- I) cross-account rollup (widespread misconfig view) -----
     tmpl = rr._TEMPLATE

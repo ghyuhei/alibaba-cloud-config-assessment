@@ -125,7 +125,7 @@ python3 "$SKILL/scripts/collect_evidence.py" \
 - 一時認証情報は**環境変数経由**で渡し、コマンドラインにもディスクにも残さない(AssumeRole応答は保存時にマスク)。
 - AssumeRole先の identity を**毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化する。
 - 評価できなかったメンバー(AssumeRole失敗・権限不足)は `coverageGaps` に記録され、**「問題なし」とは扱わない**。`manifest.json` の `memberAccounts[]` に各アカウントの結果が出る。
-- コスト候補(`cost-candidates.json`)は管理/現在アカウントだけでなく、評価済みメンバーの `raw/accounts/<uid>/` も `byScope` / `byRegion` に横断集計する。
+- コスト候補(`cost-candidates.json`)は、アイドルEIP、未アタッチディスク、停止中でも課金対象のECSを、管理/現在アカウントだけでなく評価済みメンバーの `raw/accounts/<uid>/` からも `byScope` / `byRegion` に横断集計する。
 
 **必要なRBAC**: 管理アカウントまたは委任管理アカウントの**読み取り権限** + 各メンバーに assume できる**読み取り専用ロール**。RD内で**作成**したアカウントには既定で `ResourceDirectoryAccountAccessRole`(管理アカウントから assume 可、ただしAdministratorAccess)が存在するが、**評価には最小権限の読み取り専用ロールを各アカウントへ展開し `--assume-role-name` で指定することを推奨**する。**招待**で参加したアカウントには既定ロールが無いため、読み取りロールの用意が必要。
 
@@ -254,7 +254,7 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 
 ## プロジェクト情報
 
-- **バージョン**: 1.5.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **バージョン**: 1.6.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
 - **ライセンス**: MIT([`LICENSE`](LICENSE))。
 - **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
 - **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。

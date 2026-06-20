@@ -76,7 +76,7 @@ HTMLレポートは各findingに**対応ステータス**と**コメント**を�
 
 ### コスト効率
 
-- アイドルEIP/NAT/SLB、未アタッチ・アイドルなディスク、孤立/過剰なスナップショット、停止課金中(包年包月)ECS、過剰スペック(CloudMonitor低使用率)、Savings Plan/予約インスタンス(RI)の適用率、OSSストレージクラス/ライフサイクル、SLS保持過多、公網帯域課金方式、予算/コスト異常、タグによるコスト配賦。→ `cost-optimization.md`。
+- アイドルEIP/NAT/SLB、未アタッチ・アイドルなディスク、孤立/過剰なスナップショット、停止中のsubscription ECSとPAYG標準停止(`KeepCharging`)、過剰スペック(CloudMonitor低使用率)、Savings Plan/予約インスタンス(RI)の適用率、OSSストレージクラス/ライフサイクル、SLS保持過多、公網帯域課金方式、予算/コスト異常、タグによるコスト配賦。→ `cost-optimization.md`。
 
 ### ベストプラクティス(Well-Architected)
 

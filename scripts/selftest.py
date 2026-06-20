@@ -287,13 +287,34 @@ def test_collector() -> None:
     for verb in ["Create", "Delete", "Modify", "Set", "Put", "Add", "Authorize", "Enable", "Stop"]:
         check("write verb rejected: " + verb, not ce.is_read_only_action(verb + "Thing"))
     check("ossutil: exact read-only forms accepted",
-          ce.is_allowed_ossutil_args(["ls", "-s"])
+          ce.is_allowed_ossutil_args(["version"])
+          and ce.is_allowed_ossutil_args(["ls", "-s"])
           and ce.is_allowed_ossutil_args(["stat", "oss://bucket-a"])
-          and ce.is_allowed_ossutil_args(["bucket-policy", "--method", "get", "oss://bucket-a"]))
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-public-access-block", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-policy", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-public-access-block", "--bucket", "bucket-a",
+               "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-encryption", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-logging", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-versioning", "--bucket", "bucket-a", "--output-format", "json"])
+          and ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-lifecycle", "--bucket", "bucket-a", "--output-format", "json"]))
     check("ossutil: mutating/extra forms rejected",
-          not ce.is_allowed_ossutil_args(["bucket-policy", "--method", "put", "oss://bucket-a"])
+          not ce.is_allowed_ossutil_args(["api", "put-bucket-policy", "--bucket", "bucket-a"])
           and not ce.is_allowed_ossutil_args(["rm", "oss://bucket-a"])
-          and not ce.is_allowed_ossutil_args(["ls", "-s", "--config-file", "unexpected-config"]))
+          and not ce.is_allowed_ossutil_args(["ls", "-s", "--config-file", "unexpected-config"])
+          and not ce.is_allowed_ossutil_args(
+              ["api", "get-bucket-policy", "--bucket", "bucket-a", "--output-format", "yaml"]))
+    check("ossutil: version parser targets tool version",
+          ce.parse_ossutil_version("ossutil version 2.2.1 go1.24.0") == (2, 2, 1)
+          and ce.parse_ossutil_version("2.3.0") == (2, 3, 0)
+          and ce.parse_ossutil_version("unknown") is None)
 
     all_steps = ce.GLOBAL_STEPS + ce.RD_MEMBER_STEPS + ce.REGIONAL_STEPS
     check("registry: all actions read-only", all(ce.is_read_only_action(s["action"]) for s in all_steps))
@@ -314,11 +335,11 @@ def test_collector() -> None:
                  lambda: col.run_aliyun("t", "ecs", "DeleteInstance"))
     check_raises("ossutil rejects non-readonly subcommand", ValueError,
                  lambda: col._run_ossutil("t", ["rm", "oss://x"]))
-    check_raises("aliyun oss rejects non-readonly subcommand", ValueError,
-                 lambda: col._run_aliyun_oss("t", ["rm", "oss://x"]))
+    check_raises("member ossutil requires assumed credentials", ValueError,
+                 lambda: col._run_ossutil("t", ["ls", "-s"], use_assumed_credentials=True))
 
-    # Member-account OSS via `aliyun oss` (closes the previous member-oss gap):
-    # rides assumed-role env creds, never puts the secret on the command line.
+    # Member-account OSS maps the verified AssumeRole session to ossutil's
+    # documented OSS_* environment variables, never to command-line arguments.
     tmp_oss = tempfile.mkdtemp(prefix="ali-moss-")
     col_oss = ce.Collector(ce.parse_args(["--out", tmp_oss, "--regions", "cn-hangzhou", "--include-oss-acl"]))
     col_oss._scope = "accounts/2001"
@@ -327,28 +348,63 @@ def test_collector() -> None:
     oss_calls: list = []
 
     def _fake_oss(cmd, **kw):
-        oss_calls.append(cmd)
-        if cmd[:3] == ["aliyun", "oss", "ls"]:
+        oss_calls.append((cmd, kw))
+        if cmd[:2] == ["ossutil", "version"]:
+            return types.SimpleNamespace(returncode=0, stdout="ossutil version 2.2.1\n", stderr="")
+        if cmd[:2] == ["ossutil", "ls"]:
             return types.SimpleNamespace(returncode=0, stdout="oss://member-bucket\n", stderr="")
+        if cmd[:3] == ["ossutil", "api", "get-bucket-policy"]:
+            return types.SimpleNamespace(
+                returncode=1, stdout="", stderr="NoSuchBucketPolicy: policy does not exist")
         return types.SimpleNamespace(returncode=0, stdout="ACL: private (token STS.LongSessionToken99999)\n", stderr="")
 
     _orig = ce.subprocess.run
     _orig_which = ce.shutil.which
     ce.subprocess.run = _fake_oss
-    ce.shutil.which = lambda binary: "/usr/bin/" + binary  # pretend `aliyun` is on PATH
+    ce.shutil.which = lambda binary: "/usr/bin/" + binary  # pretend ossutil is on PATH
+    # Simulate an operator shell that already authenticates the MANAGEMENT account
+    # via env vars — these must NOT leak into the member OSS subprocess.
+    os.environ["ALIBABA_CLOUD_ACCESS_KEY_ID"] = "MGMT-COMPETING-KEY"
+    os.environ["ALICLOUD_ACCESS_KEY"] = "MGMT-COMPETING-2"
     try:
-        col_oss._collect_oss(via_cli=True)
+        col_oss._collect_oss(use_assumed_credentials=True)
     finally:
         ce.subprocess.run = _orig
         ce.shutil.which = _orig_which
-    check("member-oss: uses `aliyun oss` ls", any(c[:3] == ["aliyun", "oss", "ls"] for c in oss_calls))
-    check("member-oss: stat per bucket via aliyun oss", any(c[:3] == ["aliyun", "oss", "stat"] for c in oss_calls))
-    check("member-oss: env creds (no --profile on cmd)", all("--profile" not in c for c in oss_calls))
-    check("member-oss: secret never on command line", all("sekretAKSecret123" not in " ".join(c) for c in oss_calls))
+        os.environ.pop("ALIBABA_CLOUD_ACCESS_KEY_ID", None)
+        os.environ.pop("ALICLOUD_ACCESS_KEY", None)
+    check("member-oss: uses ossutil ls", any(c[:2] == ["ossutil", "ls"] for c, _ in oss_calls))
+    check("member-oss: validates supported ossutil version",
+          any(c[:2] == ["ossutil", "version"] for c, _ in oss_calls))
+    check("member-oss: stat per bucket via ossutil", any(c[:2] == ["ossutil", "stat"] for c, _ in oss_calls))
+    check("member-oss: account Block Public Access collected",
+          any(c[:3] == ["ossutil", "api", "get-public-access-block"] for c, _ in oss_calls))
+    check("member-oss: bucket policy + Block Public Access collected",
+          any(c[:3] == ["ossutil", "api", "get-bucket-policy"] for c, _ in oss_calls)
+          and any(c[:3] == ["ossutil", "api", "get-bucket-public-access-block"] for c, _ in oss_calls))
+    check("member-oss: encryption/logging/versioning/lifecycle collected",
+          all(any(c[:3] == ["ossutil", "api", operation] for c, _ in oss_calls)
+              for operation in ("get-bucket-encryption", "get-bucket-logging",
+                                "get-bucket-versioning", "get-bucket-lifecycle")))
+    check("member-oss: maps AccessKey ID to official OSS env",
+          all(kw["env"]["OSS_ACCESS_KEY_ID"] == "k" for _, kw in oss_calls))
+    check("member-oss: maps secret/token to official OSS env",
+          all(kw["env"]["OSS_ACCESS_KEY_SECRET"] == "sekretAKSecret123"
+              and kw["env"]["OSS_SESSION_TOKEN"] == "STS.LongSessionToken99999"
+              for _, kw in oss_calls))
+    check("member-oss: deterministic region mapped to OSS env",
+          all(kw["env"]["OSS_REGION"] == "cn-hangzhou" for _, kw in oss_calls))
+    check("member-oss: competing management creds stripped (no misattribution)",
+          all("ALIBABA_CLOUD_ACCESS_KEY_ID" not in kw["env"] and "ALICLOUD_ACCESS_KEY" not in kw["env"]
+              for _, kw in oss_calls))
+    check("member-oss: secret never on command line",
+          all("sekretAKSecret123" not in " ".join(c) for c, _ in oss_calls))
     stat_raw = (pathlib.Path(tmp_oss) / "raw/accounts/2001/oss/stat/member-bucket.json")
     check("member-oss: evidence written under member scope", stat_raw.exists())
     check("member-oss: token scrubbed from saved OSS output",
           "STS.LongSessionToken99999" not in stat_raw.read_text(encoding="utf-8"))
+    check("member-oss: absent bucket policy is evidence, not a coverage gap",
+          not any(g.get("label") == "oss/policy/member-bucket" for g in col_oss.coverage_gaps))
 
     # Hardening: unsafe dynamically-derived identifiers must be rejected.
     check("safe-id: normal ids/names accepted",

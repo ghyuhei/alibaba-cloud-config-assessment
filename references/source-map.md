@@ -46,6 +46,14 @@ Last reviewed: 2026-06-20
 - GetBucketAcl API: https://www.alibabacloud.com/help/en/oss/developer-reference/getbucketacl
 - Bucket policies (restrict access over internet): https://www.alibabacloud.com/help/en/oss/user-guide/tutorial-use-bucket-policies-to-restrict-access-to-oss-over-the-internet
 - ossutil stat (bucket/object metadata incl. ACL): https://www.alibabacloud.com/help/en/oss/developer-reference/stat
+- ossutil 2.0 overview and STS environment variables: https://www.alibabacloud.com/help/en/oss/developer-reference/ossutil-overview/
+- ossutil get-bucket-policy: https://www.alibabacloud.com/help/en/oss/developer-reference/get-bucket-policy
+- ossutil get-bucket-encryption: https://www.alibabacloud.com/help/en/oss/developer-reference/get-bucket-encryption
+- ossutil get-bucket-logging: https://www.alibabacloud.com/help/en/oss/developer-reference/get-bucket-logging
+- ossutil get-bucket-versioning: https://www.alibabacloud.com/help/en/oss/developer-reference/get-bucket-versioning
+- ossutil get-bucket-lifecycle: https://www.alibabacloud.com/help/en/oss/developer-reference/get-bucket-lifecycle
+- OSS GetPublicAccessBlock: https://www.alibabacloud.com/help/en/oss/developer-reference/getpublicaccessblock
+- OSS GetBucketPublicAccessBlock: https://www.alibabacloud.com/help/en/oss/developer-reference/getbucketpublicaccessblock
 
 ## ネットワーク露出（ECS/SLB/EIP）
 

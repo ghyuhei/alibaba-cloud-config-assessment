@@ -6,10 +6,10 @@
 ## [1.4.0] - 2026-06-20
 
 ### Added — メンバーアカウントのOSS被覆(業績直結のセキュリティ)
-- **メンバーアカウントのOSSを収集**: 従来 `ossutil` は assumed-role の env 認証に非対応で、`--rd-assess-members` ではメンバーのOSSが未収集(=外部公開の最重要ベクタが見えない)だった。同梱の **`aliyun oss`**(ossutil 2.0。標準の認証チェーン=プロファイル/env を使用)を採用し、メンバーごとに `raw/accounts/<uid>/oss/` へ収集。
-  - 公式ドキュメントで `aliyun oss` が `--profile`・標準認証チェーン対応・読み取り専用 `ls`/`stat` を持つことを確認。
-  - 既存の **完全一致の read-only 引数ガード**(`ls -s` / `stat oss://<valid>` / `bucket-policy --method get`)とバケット名検証をそのまま適用。一時secret/tokenはcmdline・ディスクに出さず、保存出力は scrub 済み。管理アカウントのossutilパスは無変更。
-  - これで**全RDアカウントのOSS公開バケットを検出**できる。自己テスト +7。
+- **メンバーアカウントのOSSを収集**: 従来は `--rd-assess-members` でメンバーのOSSを未収集としていた。AssumeRoleで得た検証済み一時資格情報を、ossutil 2.xが公式対応する `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` / `OSS_SESSION_TOKEN` 環境変数へ写し、メンバーごとに `raw/accounts/<uid>/oss/` へ収集。
+  - `aliyun oss` はAlibaba Cloud CLIソース上で削除予定の旧OSSコマンドであり、新しいossutil 2.xと同一視しない。外部契約は公式のossutilコマンドと環境変数に限定。
+  - **ossutil 2.xの正式コマンドへ統一**: 公式配布の2.2.1以上・3.0未満を検証し、完全一致のread-only許可リストを適用。ACL、policy、アカウント/バケットBPA、暗号化、ログ、versioning、lifecycleを `--include-oss` だけで収集する。一時secret/tokenはcmdline・ディスクに出さず、保存出力はscrub済み。
+  - 収集不能はcoverage gapとして残し、被覆を過大表示しない。自己テストでコマンド形、env写像、秘密非露出、保存先、scrubを検証。
 
 ## [1.3.1] - 2026-06-20
 

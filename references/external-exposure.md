@@ -26,13 +26,13 @@ OSSの公開はデータ漏えいに直結する。次を多層で確認する�
 - severity: 機微データなら **Critical**。空/非機微でも **High**(誤用リスク)。`public-read-write`(匿名書き込み可)は常に **Critical**。
 
 ### 1.2 Block Public Access（公共访问拦截）
-- 検知: アカウントレベル/バケットレベルのBlock Public Access(BPA)設定(`GetBucketPublicAccessBlock`)。**注: BPA状態は `ossutil` では取得不可。OSS API(`GetBucketPublicAccessBlock`)または SDK/`aliyun oss api` で確認する。**
+- 検知: アカウントレベル/バケットレベルのBlock Public Access(BPA)設定。ossutil 2.xの `api get-public-access-block` / `api get-bucket-public-access-block --bucket <name>` で確認する。
 - Expected: 公開が不要なら**アカウント全体でBPAを有効**にし、public ACL/policyを無効化する。
 - 重要(recency): **2025-10-13以降に作成された新規バケットはBPAが既定で有効、ACL既定もprivate**。リスクは**それ以前から存在する古いバケット**や、明示的に公開設定したバケットに集中する。作成日とBPA設定を突き合わせる。
 - severity: 機微データバケットでBPA無効かつpublic設定可能 → **High**。
 
 ### 1.3 バケットポリシー（bucket policy）
-- 検知: bucket policyに匿名(`Principal: *` 相当)や全RAM/外部アカウントへの広範な `Allow`(`GetBucketPolicy` / `ossutil bucket-policy --method get`)。
+- 検知: bucket policyに匿名(`Principal: *` 相当)や全RAM/外部アカウントへの広範な `Allow`(`GetBucketPolicy` / `ossutil api get-bucket-policy --bucket <name>`)。
 - Expected: 最小権限。匿名Allowは静的公開用途等に限定し、対象prefix/操作を絞る。
 - 誤設定: `oss:GetObject` を匿名に全バケット許可、cross-accountに広範Allow。
 - severity: 匿名read広範 → **High〜Critical**、匿名write → **Critical**。

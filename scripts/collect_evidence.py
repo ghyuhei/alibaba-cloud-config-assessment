@@ -90,19 +90,16 @@ ROLE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9.@_-]{2,64}$")
 ACCOUNT_ID_RE = re.compile(r"^[0-9]{16,20}$")
 ACTIVE_MEMBER_STATUSES = frozenset({"CreateSuccess", "PromoteSuccess", "InviteSuccess"})
 OSS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
-# Exact ossutil 2.x read operations we are willing to run.
-OSSUTIL_READONLY = {
-    "version",
-    "ls",
-    "stat",
-    "api:get-bucket-policy",
-    "api:get-public-access-block",
-    "api:get-bucket-public-access-block",
-    "api:get-bucket-encryption",
-    "api:get-bucket-logging",
-    "api:get-bucket-versioning",
-    "api:get-bucket-lifecycle",
-}
+# Single source of truth for the read-only ossutil 2.x `api` operations this
+# collector runs. Both the validator (is_allowed_ossutil_args) and the manifest
+# display (OSSUTIL_READONLY) derive from these, so the allow-list cannot drift.
+_OSS_ACCOUNT_API_OPS = ("get-public-access-block",)
+_OSS_BUCKET_API_OPS = (
+    "get-bucket-policy", "get-bucket-public-access-block", "get-bucket-encryption",
+    "get-bucket-logging", "get-bucket-versioning", "get-bucket-lifecycle",
+)
+OSSUTIL_READONLY = {"version", "ls", "stat",
+                    *(f"api:{op}" for op in _OSS_ACCOUNT_API_OPS + _OSS_BUCKET_API_OPS)}
 OSSUTIL_EXPECTED_ABSENCE_RE = re.compile(
     r"\b(?:NoSuchBucketPolicy|NoSuchLifecycle|NoSuchBucketEncryption|"
     r"ServerSideEncryptionConfigurationNotFoundError)\b",
@@ -139,23 +136,15 @@ def is_safe_identifier(value: Any) -> bool:
 
 def is_allowed_ossutil_args(args: list[str]) -> bool:
     """Allow only the exact read-only ossutil forms emitted by this collector."""
-    if args == ["version"]:
-        return True
-    if args == ["ls", "-s"]:
+    if args in (["version"], ["ls", "-s"]):
         return True
     if len(args) == 2 and args[0] == "stat":
         return bool(args[1].startswith("oss://") and OSS_BUCKET_RE.fullmatch(args[1][6:]))
-    if args == ["api", "get-public-access-block", "--output-format", "json"]:
-        return True
-    if len(args) == 6 and args[:3] in (
-        ["api", "get-bucket-policy", "--bucket"],
-        ["api", "get-bucket-public-access-block", "--bucket"],
-        ["api", "get-bucket-encryption", "--bucket"],
-        ["api", "get-bucket-logging", "--bucket"],
-        ["api", "get-bucket-versioning", "--bucket"],
-        ["api", "get-bucket-lifecycle", "--bucket"],
-    ):
-        return bool(OSS_BUCKET_RE.fullmatch(args[3])) and args[4:] == ["--output-format", "json"]
+    if len(args) == 4 and args[0] == "api" and args[1] in _OSS_ACCOUNT_API_OPS:
+        return args[2:] == ["--output-format", "json"]
+    if len(args) == 6 and args[0] == "api" and args[1] in _OSS_BUCKET_API_OPS \
+            and args[2] == "--bucket" and args[4:] == ["--output-format", "json"]:
+        return bool(OSS_BUCKET_RE.fullmatch(args[3]))
     return False
 
 

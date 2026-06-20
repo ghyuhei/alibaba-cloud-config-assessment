@@ -126,6 +126,17 @@ def test_render() -> None:
     check("html: CSP pins executable script by hash",
           csp_hash is not None and csp_hash.group(1) == actual_hash
           and "script-src 'unsafe-inline'" not in html)
+    # Independent of the production capture regex: hash the bytes a BROWSER hashes
+    # (everything between the attribute-less <script> and its </script>). If the
+    # production regex ever drifts, this catches it where jsdom (no CSP) cannot.
+    browser_view = re.search(r"<script>(.*?)</script>", html, re.S)
+    browser_hash = (base64.b64encode(hashlib.sha256(
+        browser_view.group(1).encode("utf-8")).digest()).decode("ascii") if browser_view else "")
+    check("html: CSP hash matches browser-view script bytes (independent check)",
+          csp_hash is not None and csp_hash.group(1) == browser_hash)
+    # No inline event handlers / javascript: URLs would be blocked by the hash-only CSP.
+    check("html: no inline event handlers (CSP-safe)", re.search(r'\son[a-z]+\s*=\s*["\']', html) is None)
+    check("html: no javascript: URLs", "javascript:" not in html)
     check("html: title html-escaped", "<title>T&lt;x&gt;</title>" in html)
     for pat in [r'<script[^>]+src\s*=', r'<link\b', r'@import', r'\bfetch\s*\(', r'XMLHttpRequest', r'<iframe']:
         check("html: no external/loader " + pat, re.search(pat, html, re.I) is None)

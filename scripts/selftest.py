@@ -314,6 +314,41 @@ def test_collector() -> None:
                  lambda: col.run_aliyun("t", "ecs", "DeleteInstance"))
     check_raises("ossutil rejects non-readonly subcommand", ValueError,
                  lambda: col._run_ossutil("t", ["rm", "oss://x"]))
+    check_raises("aliyun oss rejects non-readonly subcommand", ValueError,
+                 lambda: col._run_aliyun_oss("t", ["rm", "oss://x"]))
+
+    # Member-account OSS via `aliyun oss` (closes the previous member-oss gap):
+    # rides assumed-role env creds, never puts the secret on the command line.
+    tmp_oss = tempfile.mkdtemp(prefix="ali-moss-")
+    col_oss = ce.Collector(ce.parse_args(["--out", tmp_oss, "--regions", "cn-hangzhou", "--include-oss-acl"]))
+    col_oss._scope = "accounts/2001"
+    col_oss._cred_env = {"ALIBABA_CLOUD_ACCESS_KEY_ID": "k", "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "sekretAKSecret123",
+                         "ALIBABA_CLOUD_SECURITY_TOKEN": "STS.LongSessionToken99999"}
+    oss_calls: list = []
+
+    def _fake_oss(cmd, **kw):
+        oss_calls.append(cmd)
+        if cmd[:3] == ["aliyun", "oss", "ls"]:
+            return types.SimpleNamespace(returncode=0, stdout="oss://member-bucket\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="ACL: private (token STS.LongSessionToken99999)\n", stderr="")
+
+    _orig = ce.subprocess.run
+    _orig_which = ce.shutil.which
+    ce.subprocess.run = _fake_oss
+    ce.shutil.which = lambda binary: "/usr/bin/" + binary  # pretend `aliyun` is on PATH
+    try:
+        col_oss._collect_oss(via_cli=True)
+    finally:
+        ce.subprocess.run = _orig
+        ce.shutil.which = _orig_which
+    check("member-oss: uses `aliyun oss` ls", any(c[:3] == ["aliyun", "oss", "ls"] for c in oss_calls))
+    check("member-oss: stat per bucket via aliyun oss", any(c[:3] == ["aliyun", "oss", "stat"] for c in oss_calls))
+    check("member-oss: env creds (no --profile on cmd)", all("--profile" not in c for c in oss_calls))
+    check("member-oss: secret never on command line", all("sekretAKSecret123" not in " ".join(c) for c in oss_calls))
+    stat_raw = (pathlib.Path(tmp_oss) / "raw/accounts/2001/oss/stat/member-bucket.json")
+    check("member-oss: evidence written under member scope", stat_raw.exists())
+    check("member-oss: token scrubbed from saved OSS output",
+          "STS.LongSessionToken99999" not in stat_raw.read_text(encoding="utf-8"))
 
     # Hardening: unsafe dynamically-derived identifiers must be rejected.
     check("safe-id: normal ids/names accepted",

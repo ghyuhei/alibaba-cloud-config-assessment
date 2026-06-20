@@ -83,7 +83,7 @@ python3 "$SKILL/scripts/render_report.py" "$SKILL/examples/findings.example.json
 ## 前提条件
 
 - **Alibaba Cloud CLI (`aliyun`)**: [インストール](https://www.alibabacloud.com/help/en/cli/quickly-start-using-alibaba-cloud-cli)。`aliyun configure --profile ro` で読み取り専用RAMユーザーのプロファイルを作成し、既定regionを設定しておく。
-- **OSSを収集する場合は `ossutil`**(任意): OSSのバケット/ACL/policy確認に使う。Block Public Accessはossutilでは取れないためOSS APIで確認。
+- **OSSを収集する場合**: 管理アカウントは `ossutil`(任意)、**メンバーアカウント(`--rd-assess-members`)は同梱の `aliyun oss`** を使う(assumed-roleのenv認証に対応するため、メンバーのOSSも収集できる)。Block Public Accessはどちらでも取れないためOSS APIで確認。
 - **Python 3.9+**: 補助スクリプトは標準ライブラリのみ。追加インストール不要。
 - **権限**: 下記の読み取り専用RAM権限。
 
@@ -121,7 +121,7 @@ python3 "$SKILL/scripts/collect_evidence.py" \
   --include-oss --out ./alicloud-evidence
 ```
 
-- 各メンバーに `sts AssumeRole` し、`raw/accounts/<uid>/` 配下に読み取り専用で収集する。**AssumeRoleは認証であり、収集する各APIは引き続き読み取り専用に限定**される。
+- 各メンバーに `sts AssumeRole` し、`raw/accounts/<uid>/` 配下に読み取り専用で収集する。**AssumeRoleは認証であり、収集する各APIは引き続き読み取り専用に限定**される。OSSもメンバーごとに収集する(`aliyun oss` が検証済みのenv認証を使用。`--include-oss`)。**外部公開の最重要ベクタであるOSS公開バケットを、全アカウントで検出できる。**
 - 一時認証情報は**環境変数経由**で渡し、コマンドラインにもディスクにも残さない(AssumeRole応答は保存時にマスク)。
 - AssumeRole先の identity を**毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化する。
 - 評価できなかったメンバー(AssumeRole失敗・権限不足)は `coverageGaps` に記録され、**「問題なし」とは扱わない**。`manifest.json` の `memberAccounts[]` に各アカウントの結果が出る。
@@ -254,7 +254,7 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 
 ## プロジェクト情報
 
-- **バージョン**: 1.3.1(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **バージョン**: 1.4.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
 - **ライセンス**: MIT([`LICENSE`](LICENSE))。
 - **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
 - **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。

@@ -3,6 +3,14 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.4.0] - 2026-06-20
+
+### Added — メンバーアカウントのOSS被覆(業績直結のセキュリティ)
+- **メンバーアカウントのOSSを収集**: 従来 `ossutil` は assumed-role の env 認証に非対応で、`--rd-assess-members` ではメンバーのOSSが未収集(=外部公開の最重要ベクタが見えない)だった。同梱の **`aliyun oss`**(ossutil 2.0。標準の認証チェーン=プロファイル/env を使用)を採用し、メンバーごとに `raw/accounts/<uid>/oss/` へ収集。
+  - 公式ドキュメントで `aliyun oss` が `--profile`・標準認証チェーン対応・読み取り専用 `ls`/`stat` を持つことを確認。
+  - 既存の **完全一致の read-only 引数ガード**(`ls -s` / `stat oss://<valid>` / `bucket-policy --method get`)とバケット名検証をそのまま適用。一時secret/tokenはcmdline・ディスクに出さず、保存出力は scrub 済み。管理アカウントのossutilパスは無変更。
+  - これで**全RDアカウントのOSS公開バケットを検出**できる。自己テスト +7。
+
 ## [1.3.1] - 2026-06-20
 
 Enterprise運用での誤判定・誤共有・誤帰属を潰す安全側の修正。`schemaVersion` は `1.0` のまま後方互換。

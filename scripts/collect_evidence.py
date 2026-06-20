@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -549,18 +549,15 @@ class Collector:
         if self.args.regions:
             self.run_aliyun("actiontrail/trails", "actiontrail", "DescribeTrails", region=self.args.regions[0])
 
-        # OSS via ossutil uses its own credential config and cannot ride the
-        # assumed-role env, so per-member OSS is collected only for the account
-        # the operator is configured for (management).
+        # OSS: management uses ossutil (its own credential store, so capture the
+        # aliyun caller first for drift detection). Member accounts use the
+        # integrated `aliyun oss` command, which rides the verified assumed-role
+        # env credentials — closing the previous member-OSS coverage gap.
         if self.args.include_oss and self._cred_env is None:
             self._verify_oss_identity()
-            self._collect_oss()
+            self._collect_oss(via_cli=False)
         elif self.args.include_oss and self._cred_env is not None:
-            self.add_coverage_gap({
-                "label": f"{self._scope}/oss", "reason": "member-oss-skipped",
-                "detail": "OSS(ossutil) は assumed-role の env 認証に非対応のため当該メンバーでは未収集。"
-                          "当該アカウントの認証で ossutil を別途実行すること。",
-            })
+            self._collect_oss(via_cli=True)
 
     def _collect_members(self) -> None:
         """AssumeRole into each RD member and collect its posture under
@@ -925,45 +922,57 @@ class Collector:
             self._scope = old_scope
 
     # ----- OSS (best-effort via ossutil, read-only only) ------------------
-    def _collect_oss(self) -> None:
-        note = {"tool": "ossutil", "readonlySubcommands": sorted(OSSUTIL_READONLY),
-                "identityCaveat": "ossutil uses its own credential/config store. Compare "
-                                  "raw/oss/_aliyun-caller-before-ossutil.json with the ossutil "
-                                  "configured account before attributing OSS evidence.",
-                "aliyunCallerEvidence": "raw/oss/_aliyun-caller-before-ossutil.json",
-                "caveat": "Block Public Access status is NOT available via ossutil; "
-                          "verify via OSS API GetBucketPublicAccessBlock."}
+    def _collect_oss(self, via_cli: bool = False) -> None:
+        # ``via_cli`` uses the integrated ``aliyun oss`` command (ossutil 2.0),
+        # which honors the standard credential chain (CLI profile OR assumed-role
+        # env credentials) — so member accounts under --rd-assess-members get OSS
+        # coverage too, with the SAME read-only arg guard and bucket validation.
+        tool = "aliyun oss" if via_cli else "ossutil"
+        run_one = self._run_aliyun_oss if via_cli else self._run_ossutil
+        binary = "aliyun" if via_cli else "ossutil"
+        note: dict[str, Any] = {
+            "tool": tool, "scope": self._scope or "management/current",
+            "readonlySubcommands": sorted(OSSUTIL_READONLY),
+            "caveat": f"Block Public Access status is NOT available via {tool}; "
+                      "verify via OSS API GetBucketPublicAccessBlock."}
+        if not via_cli:
+            note["identityCaveat"] = ("ossutil uses its own credential/config store. Compare "
+                                      "raw/oss/_aliyun-caller-before-ossutil.json with the ossutil "
+                                      "configured account before attributing OSS evidence.")
+            note["aliyunCallerEvidence"] = "raw/oss/_aliyun-caller-before-ossutil.json"
         if self.args.dry_run:
-            note["plannedCommands"] = ["aliyun sts GetCallerIdentity --output json (caller before ossutil)",
-                                       "ossutil ls", "ossutil stat oss://<bucket> (per bucket)",
-                                       "ossutil bucket-policy --method get oss://<bucket>"]
-            self.save("raw/oss/_plan.json", note)
+            note["plannedCommands"] = ([] if via_cli else
+                                       ["aliyun sts GetCallerIdentity --output json (caller before ossutil)"]) + [
+                f"{tool} ls -s", f"{tool} stat oss://<bucket> (per bucket)",
+                f"{tool} bucket-policy --method get oss://<bucket>"]
+            self.save(self._oss_raw("_plan"), note)
             return
-        if shutil.which("ossutil") is None:
-            note["status"] = "ossutil not found on PATH; OSS skipped"
-            self.save("raw/oss/_plan.json", note)
-            self.errors.append({"label": "oss", "error": "ossutil not found"})
+        if shutil.which(binary) is None:
+            note["status"] = f"{binary} not found on PATH; OSS skipped"
+            self.save(self._oss_raw("_plan"), note)
+            self.errors.append({"label": "oss", "error": f"{binary} not found"})
             self.add_coverage_gap({
-                "label": "oss", "reason": "ossutil-not-found",
-                "detail": "OSS collection was requested but ossutil was not found; OSS is unassessed.",
+                "label": "oss", "reason": f"{binary}-not-found",
+                "detail": f"OSS collection was requested but {binary} was not found; OSS is unassessed.",
             })
             return
-        listing = self._run_ossutil("oss/ls", ["ls", "-s"])
+        listing = run_one("oss/ls", ["ls", "-s"])
         note["status"] = "collected" if listing is not None else "collection failed"
-        self.save("raw/oss/_plan.json", note)
+        self.save(self._oss_raw("_plan"), note)
         if listing is None:
             return
-        self.advisories.append(
-            "OSS evidence was collected via ossutil, whose credentials are independent from aliyun CLI; "
-            "compare raw/oss/_aliyun-caller-before-ossutil.json with ossutil configuration before "
-            "treating OSS data as belonging to the assessed account.")
+        if not via_cli:
+            self.advisories.append(
+                "OSS evidence was collected via ossutil, whose credentials are independent from aliyun CLI; "
+                "compare raw/oss/_aliyun-caller-before-ossutil.json with ossutil configuration before "
+                "treating OSS data as belonging to the assessed account.")
         discovered = sorted(set(re.findall(r"oss://([^\s/]+)", listing)))
         buckets = [bucket for bucket in discovered if OSS_BUCKET_RE.fullmatch(bucket)]
         invalid_buckets = [bucket for bucket in discovered if not OSS_BUCKET_RE.fullmatch(bucket)]
         if invalid_buckets:
             self.add_coverage_gap({
                 "label": "oss/buckets", "reason": "invalid-bucket-name",
-                "detail": f"ossutil output contained {len(invalid_buckets)} unusable bucket name(s); "
+                "detail": f"{tool} output contained {len(invalid_buckets)} unusable bucket name(s); "
                           "those buckets were not inspected.",
             })
         if len(buckets) > self.args.max_oss_buckets:
@@ -973,10 +982,14 @@ class Collector:
                           "inspected (raise --max-oss-buckets). A public bucket may be unexamined.",
             })
         for bucket in buckets[: self.args.max_oss_buckets]:
-            self._run_ossutil(f"oss/stat/{bucket}", ["stat", f"oss://{bucket}"])
+            run_one(f"oss/stat/{bucket}", ["stat", f"oss://{bucket}"])
             if self.args.include_oss_acl:
-                self._run_ossutil(f"oss/policy/{bucket}", ["bucket-policy", "--method", "get",
-                                                            f"oss://{bucket}"])
+                run_one(f"oss/policy/{bucket}", ["bucket-policy", "--method", "get", f"oss://{bucket}"])
+
+    def _oss_raw(self, name: str) -> str:
+        """Scope-aware relative path for an OSS evidence file (member scopes land
+        under raw/accounts/<uid>/oss/)."""
+        return str(self.raw_path_for(f"oss/{name}").relative_to(self.out))
 
     def _verify_oss_identity(self) -> None:
         """ossutil uses a separate credential store. Capture the aliyun caller
@@ -1010,6 +1023,48 @@ class Collector:
             self.add_coverage_gap({
                 "label": label, "reason": "ossutil-error", "returncode": proc.returncode,
                 "detail": f"ossutil read failed; this OSS evidence is unassessed. "
+                          f"stderr: {record['stderr'][:500]}",
+            })
+            return None
+        return proc.stdout
+
+    def _run_aliyun_oss(self, label: str, oss_args: list[str]) -> str | None:
+        """Run the integrated ``aliyun oss`` command (ossutil 2.0). Unlike standalone
+        ossutil it honors the standard credential chain — the management profile OR
+        the assumed-role env credentials — so OSS is collected for member accounts
+        too. Same exact read-only arg guard; failures become coverage gaps; saved
+        output is scrubbed of the active session secret/token."""
+        if not is_allowed_ossutil_args(oss_args):
+            raise ValueError(f"refusing unsafe or unsupported aliyun oss arguments: {oss_args!r}")
+        cmd = ["aliyun", "oss", *oss_args]
+        env = os.environ.copy()
+        if self._cred_env:
+            env.update(self._cred_env)       # assumed-role temp creds (member); never on cmdline
+        elif self.args.profile:
+            cmd += ["--profile", self.args.profile]
+        record: dict[str, Any] = {"label": label, "cmd": cmd,
+                                  "started": dt.datetime.now(dt.timezone.utc).isoformat()}
+        try:
+            proc = subprocess.run(cmd, check=False, text=True, capture_output=True,
+                                  timeout=self.args.timeout, env=env)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            record.update({"ok": False, "error": str(exc)})
+            self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+            self.errors.append({"label": label, "error": str(exc)})
+            self.add_coverage_gap({
+                "label": label, "reason": "aliyun-oss-execution-error",
+                "detail": f"aliyun oss read failed: {str(exc)[:300]}; this OSS evidence is unassessed.",
+            })
+            return None
+        record.update({"returncode": proc.returncode, "ok": proc.returncode == 0,
+                       "stdout": self._scrub_secrets(proc.stdout[:20000]),
+                       "stderr": self._scrub_secrets((proc.stderr or "").strip()[:2000])})
+        self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
+        if proc.returncode != 0:
+            self.errors.append({"label": label, "stderr": record["stderr"]})
+            self.add_coverage_gap({
+                "label": label, "reason": "aliyun-oss-error", "returncode": proc.returncode,
+                "detail": f"aliyun oss read failed; this OSS evidence is unassessed. "
                           f"stderr: {record['stderr'][:500]}",
             })
             return None

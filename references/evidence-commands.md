@@ -140,7 +140,7 @@ aliyun kms GetKeyRotationStatus --KeyId <id> --RegionId <r>                   # 
 
 ### OSS（ossutil / OSS API。RPCの Describe/List とは別系統）
 
-OSSは `aliyun <product>` のRPC形式ではなく、`ossutil`(推奨)またはOSS REST/SDKで確認する。**いずれも読み取り専用コマンドだけ使う。**
+OSSは `aliyun <product>` のRPC形式ではなく、`ossutil` または同梱の **`aliyun oss`**(ossutil 2.0)で確認する。**いずれも読み取り専用コマンドだけ使う。** コレクタは管理アカウントを `ossutil`、メンバーアカウント(`--rd-assess-members`)を `aliyun oss`(assumed-roleのenv認証に対応)で収集する。`aliyun oss ls`/`stat` は `ossutil` と同一構文。
 
 ```bash
 ossutil ls                                          # バケット一覧(確認済)

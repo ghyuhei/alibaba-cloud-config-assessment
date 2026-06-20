@@ -83,7 +83,7 @@ python3 "$SKILL/scripts/render_report.py" "$SKILL/examples/findings.example.json
 ## 前提条件
 
 - **Alibaba Cloud CLI (`aliyun`)**: [インストール](https://www.alibabacloud.com/help/en/cli/quickly-start-using-alibaba-cloud-cli)。`aliyun configure --profile ro` で読み取り専用RAMユーザーのプロファイルを作成し、既定regionを設定しておく。
-- **OSSを収集する場合**: 管理アカウントは `ossutil`(任意)、**メンバーアカウント(`--rd-assess-members`)は同梱の `aliyun oss`** を使う(assumed-roleのenv認証に対応するため、メンバーのOSSも収集できる)。Block Public Accessはどちらでも取れないためOSS APIで確認。
+- **OSSを収集する場合は `ossutil` 2.2.1以上・3.0未満**(任意): 管理アカウントは既存のossutil設定、メンバーアカウント(`--rd-assess-members`)はAssumeRoleの一時資格情報を公式の `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` / `OSS_SESSION_TOKEN` 環境変数で渡す。`--include-oss` で版を検証し、ACL、bucket policy、アカウント/バケットのBlock Public Access、暗号化、ログ、versioning、lifecycleまで取得する。
 - **Python 3.9+**: 補助スクリプトは標準ライブラリのみ。追加インストール不要。
 - **権限**: 下記の読み取り専用RAM権限。
 
@@ -121,7 +121,7 @@ python3 "$SKILL/scripts/collect_evidence.py" \
   --include-oss --out ./alicloud-evidence
 ```
 
-- 各メンバーに `sts AssumeRole` し、`raw/accounts/<uid>/` 配下に読み取り専用で収集する。**AssumeRoleは認証であり、収集する各APIは引き続き読み取り専用に限定**される。OSSもメンバーごとに収集する(`aliyun oss` が検証済みのenv認証を使用。`--include-oss`)。**外部公開の最重要ベクタであるOSS公開バケットを、全アカウントで検出できる。**
+- 各メンバーに `sts AssumeRole` し、`raw/accounts/<uid>/` 配下に読み取り専用で収集する。**AssumeRoleは認証であり、収集する各APIは引き続き読み取り専用に限定**される。`--include-oss` では、検証済みの一時資格情報をossutil 2.xの公式 `OSS_*` 環境変数へ渡し、OSSもメンバーごとに収集する。収集不能時はcoverage gapとなり、全アカウントを収集できた場合だけOSS公開バケットの横断評価を完了扱いにできる。
 - 一時認証情報は**環境変数経由**で渡し、コマンドラインにもディスクにも残さない(AssumeRole応答は保存時にマスク)。
 - AssumeRole先の identity を**毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化する。
 - 評価できなかったメンバー(AssumeRole失敗・権限不足)は `coverageGaps` に記録され、**「問題なし」とは扱わない**。`manifest.json` の `memberAccounts[]` に各アカウントの結果が出る。
@@ -219,7 +219,7 @@ alibaba-cloud-config-assessment/
 - **オフラインHTML**: レポートは外部リソースを一切読み込まない。`<meta>` の Content-Security-Policy でネットワーク送信を抑止し、実行スクリプトは生成時のSHA-256 hashだけを許可する。
 - **XSS安全**: finding文字列はJSONとして `<script type=application/json>` に埋め込み(`<`,`>`,`&` をエスケープ)、描画は `textContent` のみ。`innerHTML` は使わない。
 - **資格情報**: コレクタはCLIプロファイル経由で認証し、AccessKeyをコマンドラインに渡さず、ログにも出さない。
-- **OSS証跡の帰属注意**: OSS収集は `ossutil` を使うため、`aliyun` CLIとは別の認証設定を参照し得る。`raw/oss/_aliyun-caller-before-ossutil.json` とossutil設定を照合し、誤アカウント証跡として扱わない。
+- **OSS証跡の帰属注意**: 管理アカウントのOSS収集は `ossutil` の独立設定を参照し得るため、`raw/oss/_aliyun-caller-before-ossutil.json` とossutil設定を照合する。メンバーはidentity検証済みAssumeRoleセッションを公式 `OSS_*` 環境変数で渡し、資格情報を引数・ディスクへ出さない。
 
 ### テスト
 
@@ -238,7 +238,7 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 | `non-json-output` coverage gap | `aliyun` がJSON以外を返した。コレクタは `--output json` を付けるが、CLI/ラッパー/環境設定を確認し再実行。 |
 | `empty-json-output` / `api-error` coverage gap | 応答が空、またはAPIが失敗したため評価不能。`errors.json` と該当raw記録のstderrを確認し、権限・region・サービス有効化・一時障害を解消して再実行。 |
 | `InvalidRegionId` / エンドポイント解決失敗 | partition(中国/国際)とregionを確認。当該regionでサービス未提供の可能性。 |
-| OSSのBlock Public Accessが取れない | ossutilは非対応。OSS API `GetBucketPublicAccessBlock` で確認。ossutilの認証アカウントも照合する。 |
+| OSSのpolicy/BPAがcoverage gapになる | ossutil 2.xと `oss:GetBucketPolicy` / `oss:GetPublicAccessBlock` / `oss:GetBucketPublicAccessBlock` 権限を確認する。管理アカウントではossutilの認証アカウントも照合する。 |
 | Action名が見つからない | CLIメタデータ未対応 or 名称差。API Explorer(`api.alibabacloud.com` / `api.aliyun.com`)で正式名を確認。 |
 | レポートのレビュー入力が消えた | localStorageはブラウザ/プロファイル単位。共有・恒久保存は「JSON保存」か「注釈付きHTML保存」を使う。 |
 

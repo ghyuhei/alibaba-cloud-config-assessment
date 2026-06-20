@@ -55,6 +55,20 @@ organization-specific policy.
 - Verification: CSP hash is recomputed in self-test; no external loader, dynamic
   code execution, HTML injection sink, or network API is present.
 
+### SEC-005 - High - Member OSS collection used an unproven CLI contract
+
+- Location: `scripts/collect_evidence.py` OSS collection helpers
+- Impact: treating the legacy `aliyun oss` bridge as ossutil 2.x and passing
+  `ALIBABA_CLOUD_*` variables could silently assess the wrong account or miss
+  public buckets while claiming complete cross-account coverage.
+- Fix: invoke ossutil 2.x directly; use API-level read commands for policy,
+  account/bucket Block Public Access, encryption, logging, versioning, and
+  lifecycle; and map the identity-verified AssumeRole session to documented `OSS_ACCESS_KEY_ID`,
+  `OSS_ACCESS_KEY_SECRET`, and `OSS_SESSION_TOKEN` variables. Keep credentials
+  off the command line and scrub saved process output.
+- Verification: self-tests assert the exact read-only command, official
+  environment mapping, member-scoped evidence path, and secret/token removal.
+
 ### REL-001 - High - Incomplete estate coverage could be understated
 
 - Location: `scripts/collect_evidence.py:430`, `scripts/collect_evidence.py:565`
@@ -137,3 +151,7 @@ organization-specific policy.
   <https://www.alibabacloud.com/help/en/ram/developer-reference/api-sts-2015-04-01-assumerole>
 - RAM CreateRole:
   <https://www.alibabacloud.com/help/en/ram/developer-reference/api-ram-2015-05-01-createrole>
+- OSSUtil 2.0 configuration and STS environment variables:
+  <https://www.alibabacloud.com/help/en/oss/developer-reference/ossutil-overview/>
+- Alibaba Cloud CLI OSS command registration (legacy `oss` vs new `ossutil`):
+  <https://github.com/aliyun/aliyun-cli/blob/master/main/main.go>

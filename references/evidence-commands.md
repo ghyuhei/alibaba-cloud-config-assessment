@@ -140,22 +140,25 @@ aliyun kms GetKeyRotationStatus --KeyId <id> --RegionId <r>                   # 
 
 ### OSS（ossutil / OSS API。RPCの Describe/List とは別系統）
 
-OSSは `aliyun <product>` のRPC形式ではなく、`ossutil` または同梱の **`aliyun oss`**(ossutil 2.0)で確認する。**いずれも読み取り専用コマンドだけ使う。** コレクタは管理アカウントを `ossutil`、メンバーアカウント(`--rd-assess-members`)を `aliyun oss`(assumed-roleのenv認証に対応)で収集する。`aliyun oss ls`/`stat` は `ossutil` と同一構文。
+OSSは `aliyun <product>` のRPC形式ではなく、`ossutil` 2.xで確認する。**読み取り専用コマンドだけ使う。** コレクタは管理アカウントでは既存のossutil設定を使い、メンバーアカウント(`--rd-assess-members`)ではAssumeRole応答を公式の `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` / `OSS_SESSION_TOKEN` 環境変数へ一時的に渡す。秘密を引数や設定ファイルへ書かない。
 
 ```bash
+ossutil version                                     # コレクタは2.2.1以上・3.0未満を要求
 ossutil ls                                          # バケット一覧(確認済)
 ossutil stat oss://<bucket>                         # バケットメタデータ(ACL含む。確認済: stat)
-ossutil bucket-policy --method get oss://<bucket>   # bucket policy取得(確認済: --method get)
-ossutil bucket-encryption --method get oss://<bucket>  # 要確認: SSE
-ossutil logging --method get oss://<bucket>         # 要確認: アクセスログ
-# Block Public Access(公共访问拦截)は ossutil で取得不可。
-#   → OSS API GetBucketPublicAccessBlock (GET /?publicAccessBlock) または SDK / コンソールで確認(確認済: ossutil非対応)
+ossutil api get-public-access-block                 # アカウントレベルBPA
+ossutil api get-bucket-policy --bucket <bucket>     # bucket policy
+ossutil api get-bucket-public-access-block --bucket <bucket>  # バケットレベルBPA
+ossutil api get-bucket-encryption --bucket <bucket> # SSE
+ossutil api get-bucket-logging --bucket <bucket>    # アクセスログ
+ossutil api get-bucket-versioning --bucket <bucket> # versioning
+ossutil api get-bucket-lifecycle --bucket <bucket>  # lifecycle/cost
 ```
 
 読み解き:
 
 - ACL `public-read` / `public-read-write` を最優先で抽出する。`public-read-write` は匿名書き込み可で常にCritical。
-- BPAはossutilで取れないため、OSS APIまたはコンソールで確認し、取得不能なら `EVIDENCE-EXPOSURE-*`。
+- BPAとbucket policyはossutil 2.xのAPI-level read commandで取得する。権限・CLI版・endpoint起因で取得不能なら `EVIDENCE-EXPOSURE-*`。
 - **2025-10-13以降の新規バケットはBPA既定有効・ACL既定private**。作成日と突き合わせ、古いバケットを重点確認。
 
 ## 5. 監査・検知・コンプライアンス

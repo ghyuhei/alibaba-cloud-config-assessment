@@ -3,6 +3,17 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.7.0] - 2026-06-21
+
+### Added - Audit logging completeness (ActionTrail)
+- 各ActionTrail trailで `GetTrailStatus` を収集し、`IsLogging`・`LatestDeliveryTime`・
+  `LatestDeliveryError` を確認する。`DescribeTrails` の設定(`Status=Enable`)だけでは
+  「実際に監査ログが配信されているか」は分からず、設定済みでも配信停止/失敗だと
+  証跡が欠落する(誤った安心感)。`AUDIT-01` をこの実配信証跡で評価できる。
+- `DescribeTrails` を `IncludeOrganizationTrail=true` で収集し、Resource Directory の
+  **マルチアカウントtrail**(中央集約)を取りこぼさない。メンバーアカウントのスコープでは
+  組織trailのstatus照会をスキップし、クロスアカウントの権限ノイズを避ける(読み取り専用)。
+
 ## [1.6.0] - 2026-06-20
 
 ### Added - Data protection (encryption at rest)

@@ -466,6 +466,11 @@ def test_collector() -> None:
           all(len(c["cmd"]) < 3 or c["cmd"][2].startswith(("Describe", "List", "Get", "Query", "Head")) for c in cmds))
     errs = json.loads((pathlib.Path(tmp) / "errors.json").read_text())
     check("dry-run: no errors recorded", errs == [])
+    at_cmd = [c for c in cmds if c.get("label") == "actiontrail/trails"]
+    check("dry-run: ActionTrail planned with organization trail (RD-wide visibility)",
+          bool(at_cmd) and "--IncludeOrganizationTrail" in at_cmd[0]["cmd"] and "true" in at_cmd[0]["cmd"])
+    check("dry-run: GetTrailStatus dynamic note present (logging-health probe)",
+          any("GetTrailStatus" in str(c.get("note", "")) for c in manifest["commands"]))
 
 
 def test_report_dom() -> None:
@@ -905,6 +910,46 @@ def test_multi_account() -> None:
     check("image-exposure: DescribeImages(self) collected (IsPublic/IsSelfShared)",
           any(s["action"] == "DescribeImages" and s.get("params", {}).get("ImageOwnerAlias") == "self"
               for s in ce.REGIONAL_STEPS))
+
+    # ----- J2) ActionTrail audit-logging completeness (config + actually logging) -----
+    def _fake_trails(trail_list: list) -> tuple:
+        seen: list = []
+        def fake(label, product, action, params=None, region=None, sensitive=False, expected_error=None):
+            seen.append((action, dict(params or {})))
+            return {"TrailList": trail_list} if action == "DescribeTrails" else {}
+        return seen, fake
+    # Management scope: organization trail is included, and GetTrailStatus is
+    # issued per trail so a configured-but-stopped trail can't look healthy.
+    colAT = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(), "--regions", "cn-hangzhou"]))
+    seen_at, colAT.run_aliyun = _fake_trails(  # type: ignore[method-assign]
+        [{"Name": "central-trail", "IsOrganizationTrail": True},
+         {"Name": "local-trail", "IsOrganizationTrail": False}])
+    colAT._collect_actiontrail("cn-hangzhou")
+    check("actiontrail: DescribeTrails includes organization trail (management scope)",
+          [p for a, p in seen_at if a == "DescribeTrails"] == [{"IncludeOrganizationTrail": "true"}])
+    check("actiontrail: GetTrailStatus fetched per trail with matching org flag",
+          {p["Name"]: p.get("IsOrganizationTrail") for a, p in seen_at if a == "GetTrailStatus"}
+          == {"central-trail": "true", "local-trail": "false"})
+    # Member scope (assumed creds): org trail is NOT status-queried (only the
+    # management/delegated account can read it) — avoids cross-account noise.
+    colATm = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(), "--regions", "cn-hangzhou"]))
+    colATm._cred_env = {"ALIBABA_CLOUD_ACCESS_KEY_ID": "x"}
+    seen_atm, colATm.run_aliyun = _fake_trails(  # type: ignore[method-assign]
+        [{"Name": "central-trail", "IsOrganizationTrail": True},
+         {"Name": "member-local", "IsOrganizationTrail": False}])
+    colATm._collect_actiontrail("cn-hangzhou")
+    check("actiontrail: member scope excludes org trail from DescribeTrails",
+          [p for a, p in seen_atm if a == "DescribeTrails"] == [{"IncludeOrganizationTrail": "false"}])
+    check("actiontrail: member scope skips org-trail status, keeps own trail",
+          [p["Name"] for a, p in seen_atm if a == "GetTrailStatus"] == ["member-local"])
+    # No trail at all (or a malformed/nameless entry) must not crash or fabricate health.
+    colAT0 = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(), "--regions", "cn-hangzhou"]))
+    seen_at0, colAT0.run_aliyun = _fake_trails([{"NoName": True}])  # type: ignore[method-assign]
+    colAT0._collect_actiontrail("cn-hangzhou")
+    check("actiontrail: empty/nameless trail list issues no GetTrailStatus",
+          not any(a == "GetTrailStatus" for a, _ in seen_at0))
+    check("actiontrail: both audit actions are read-only",
+          ce.is_allowed_action("DescribeTrails") and ce.is_allowed_action("GetTrailStatus"))
 
     # ----- K) cost-candidates auto-surfacing (idle EIPs / unattached disks) -----
     tmpC = tempfile.mkdtemp(prefix="ali-cost-")

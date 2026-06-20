@@ -27,8 +27,8 @@ git clone https://github.com/ghyuhei/alibaba-cloud-config-assessment.git \
 - **アイデンティティ統制**: root AccessKey、RAMユーザーのAK衛生・MFA・パスワードポリシー、過剰権限、Resource Directory / Control Policy、委任管理。
 - **監査・検知**: ActionTrail(マルチアカウントtrail)、Cloud Config(等保2.0/CIS、アカウントグループ集約)、Security Center CSPM(云平台配置检查)。
 - **暗号化**: KMS鍵ローテーション、ディスク/OSS/RDSの暗号化。
-- **コスト効率**: アイドルEIP/ディスク/SLB、停止課金、スナップショット、Savings Plan/RI、OSSストレージクラス、SLS保持、予算/タグ配賦。
-- **成果物**: 各findingを `Current/Expected/Gap/Risk/Remediation/Validation` で出し、**追跡可能なHTMLレポート**(ステータス・コメント・owner、JSON書き出し/読込、公開用マスク、印刷/PDF)を生成。
+- **コスト効率**: アイドルEIP/ディスク/SLB、停止課金、スナップショット、Savings Plan/RI、OSSストレージクラス、SLS保持、予算/タグ配賦。削減額は月額・年換算で経営報告に載せられる形にする。
+- **成果物**: 各findingを `Current/Expected/Gap/Risk/BusinessImpact/PriorityReason/Remediation/Validation` で出し、**追跡可能なHTMLレポート**(ステータス・コメント・owner、JSON書き出し/読込、公開用マスク、印刷/PDF)を生成。
 
 「決定論的な1コマンドツール」ではなく、Claudeが証跡を解釈して判断する**Skill**。証跡収集とHTML生成だけを補助スクリプトが担う。
 
@@ -125,6 +125,7 @@ python3 "$SKILL/scripts/collect_evidence.py" \
 - 一時認証情報は**環境変数経由**で渡し、コマンドラインにもディスクにも残さない(AssumeRole応答は保存時にマスク)。
 - AssumeRole先の identity を**毎回検証**し、想定アカウントに解決しない場合はデータ誤帰属を避けてスキップ+coverage gap化する。
 - 評価できなかったメンバー(AssumeRole失敗・権限不足)は `coverageGaps` に記録され、**「問題なし」とは扱わない**。`manifest.json` の `memberAccounts[]` に各アカウントの結果が出る。
+- コスト候補(`cost-candidates.json`)は管理/現在アカウントだけでなく、評価済みメンバーの `raw/accounts/<uid>/` も `byScope` / `byRegion` に横断集計する。
 
 **必要なRBAC**: 管理アカウントまたは委任管理アカウントの**読み取り権限** + 各メンバーに assume できる**読み取り専用ロール**。RD内で**作成**したアカウントには既定で `ResourceDirectoryAccountAccessRole`(管理アカウントから assume 可、ただしAdministratorAccess)が存在するが、**評価には最小権限の読み取り専用ロールを各アカウントへ展開し `--assume-role-name` で指定することを推奨**する。**招待**で参加したアカウントには既定ロールが無いため、読み取りロールの用意が必要。
 
@@ -138,7 +139,7 @@ python3 "$SKILL/scripts/collect_evidence.py" \
 
 `render_report.py` が生成するHTMLは**単一ファイル・完全オフライン**(外部CDN/フォント/解析/ネットワークを一切呼ばない)。ブラウザで開くだけ。
 
-- **ダッシュボード**: severity別・ステータス別の件数、**カバレッジバナー**(マルチアカウントで未評価があると先頭に警告)、**外部公開バナー**(最優先)、**コスト削減バナー**(各findingの `estimatedMonthlySavings` を合算した「推定削減額/月」)、対応進捗。
+- **ダッシュボード**: severity別・ステータス別の件数、**カバレッジバナー**(マルチアカウントで未評価があると先頭に警告)、**外部公開バナー**(最優先)、**コスト削減バナー**(各findingの `estimatedMonthlySavings` を合算した「推定削減額/月」と年換算)、対応進捗。
 - **finding単位の入力**:
   - **ステータス**: 未対応 / トリアージ中 / 対応中 / リスク受容 / 対応済み / 対象外。
   - **コメント / 対応メモ**、**Owner上書き**。
@@ -214,9 +215,11 @@ alibaba-cloud-config-assessment/
 ## 安全性の保証
 
 - **読み取り専用**: コレクタは `Describe/List/Get/Query/Head` 以外のActionを拒否する(レジストリを起動時に検証)。ossutilは読み取りサブコマンドのみ。設定変更・削除は行わない。
-- **オフラインHTML**: レポートは外部リソースを一切読み込まない。`<meta>` の Content-Security-Policy でネットワーク送信も抑止。
+- **決定論的なCLI出力**: `aliyun` 呼び出しは `--output json` を強制する。空stdout・非JSON・一般APIエラー・timeout・CLI欠落は `coverageGaps` に記録し、評価不能として扱う(失敗や空応答を「問題なし」と誤読しない)。Enterprise/CIでは `--fail-on-coverage-gap` を付けると証跡保存後に終了コード2となる。
+- **オフラインHTML**: レポートは外部リソースを一切読み込まない。`<meta>` の Content-Security-Policy でネットワーク送信を抑止し、実行スクリプトは生成時のSHA-256 hashだけを許可する。
 - **XSS安全**: finding文字列はJSONとして `<script type=application/json>` に埋め込み(`<`,`>`,`&` をエスケープ)、描画は `textContent` のみ。`innerHTML` は使わない。
 - **資格情報**: コレクタはCLIプロファイル経由で認証し、AccessKeyをコマンドラインに渡さず、ログにも出さない。
+- **OSS証跡の帰属注意**: OSS収集は `ossutil` を使うため、`aliyun` CLIとは別の認証設定を参照し得る。`raw/oss/_aliyun-caller-before-ossutil.json` とossutil設定を照合し、誤アカウント証跡として扱わない。
 
 ### テスト
 
@@ -232,8 +235,10 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 | --- | --- |
 | `aliyun: command not found` | Alibaba Cloud CLIを導入し、`aliyun configure` でプロファイル作成。 |
 | `Forbidden.RAM` / `NoPermission` | 評価用RAMに読み取り権限が不足。`EVIDENCE-*` finding として扱われる(「問題なし」ではない)。 |
+| `non-json-output` coverage gap | `aliyun` がJSON以外を返した。コレクタは `--output json` を付けるが、CLI/ラッパー/環境設定を確認し再実行。 |
+| `empty-json-output` / `api-error` coverage gap | 応答が空、またはAPIが失敗したため評価不能。`errors.json` と該当raw記録のstderrを確認し、権限・region・サービス有効化・一時障害を解消して再実行。 |
 | `InvalidRegionId` / エンドポイント解決失敗 | partition(中国/国際)とregionを確認。当該regionでサービス未提供の可能性。 |
-| OSSのBlock Public Accessが取れない | ossutilは非対応。OSS API `GetBucketPublicAccessBlock` で確認。 |
+| OSSのBlock Public Accessが取れない | ossutilは非対応。OSS API `GetBucketPublicAccessBlock` で確認。ossutilの認証アカウントも照合する。 |
 | Action名が見つからない | CLIメタデータ未対応 or 名称差。API Explorer(`api.alibabacloud.com` / `api.aliyun.com`)で正式名を確認。 |
 | レポートのレビュー入力が消えた | localStorageはブラウザ/プロファイル単位。共有・恒久保存は「JSON保存」か「注釈付きHTML保存」を使う。 |
 
@@ -249,8 +254,8 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 
 ## プロジェクト情報
 
-- **バージョン**: 1.3.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **バージョン**: 1.3.1(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
 - **ライセンス**: MIT([`LICENSE`](LICENSE))。
 - **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
 - **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。
-- **品質ゲート**: `python3 scripts/selftest.py`(オフライン回帰テスト一式)、`render_report.py --strict`、CI(ruff/bandit/py3.9–3.12/node)。
+- **品質ゲート**: `python3 scripts/selftest.py`(オフライン回帰テスト一式)、`render_report.py --strict`、`collect_evidence.py --fail-on-coverage-gap`、CI(ruff/bandit/py3.9–3.14/node/jsdom/Terraform fmt/init/validate)。

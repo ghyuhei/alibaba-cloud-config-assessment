@@ -24,6 +24,11 @@ accounts-index.json
 node_modules/
 package-lock.json
 
+# Terraform working directory (provider lock is intentionally tracked)
+.terraform/
+crash.log
+crash.*.log
+
 # OS / editor
 .DS_Store
 *.swp

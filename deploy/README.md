@@ -13,12 +13,13 @@ and you run it deliberately in your own accounts.
 ## What gets created (per member account)
 
 - A RAM role (default name `ReadOnlyAuditRole`) that **only** the assessment
-  principal in your management/security account may assume.
+  principal in your management/security account may assume. The Terraform default
+  trusts `role/AssessmentRunner`, not the whole account.
 - Attachment of `ReadOnlyAccess` (read-all, no write/delete). Scope further with
   `Aliyun*ReadOnlyAccess` policies if you prefer.
 
-> **Least privilege**: prefer trusting a specific user/role (`assessment_principal =
-> "role/AssessmentRunner"`) over the whole account (`root`), and a read-only system
+> **Least privilege**: trust a specific user/role (`assessment_principal =
+> "role/AssessmentRunner"`) instead of the whole account, and a read-only system
 > policy over `AdministratorAccess`. Do **not** reuse the broad
 > `ResourceDirectoryAccountAccessRole` (AdministratorAccess) for assessment.
 
@@ -37,6 +38,12 @@ Repeat per member account (provider aliases / a CI matrix / workspaces), or fold
 into your account-factory / landing-zone pipeline so new members get the role
 automatically.
 
+Inputs are validated before apply. The provider is constrained to the current
+RAM-role schema (`>= 1.252.0`) within the `1.x` major line, and role deletion
+does not force-remove unrelated bindings. The committed `.terraform.lock.hcl`
+pins the signed provider checksums for Linux, macOS, and Windows; review lock
+updates as supply-chain changes.
+
 ## Deploy with the CLI (one member) — for reference
 
 `CreateRole`/`AttachPolicyToRole` are **write** actions; run them yourself in the
@@ -44,7 +51,8 @@ member account (the collector never does):
 
 ```bash
 aliyun ram CreateRole --RoleName ReadOnlyAuditRole \
-  --AssumeRolePolicyDocument "$(sed 's/<ASSESSMENT_ACCOUNT_UID>/<uid>/' trust-policy.json)"
+  --AssumeRolePolicyDocument "$(sed -e 's/<ASSESSMENT_ACCOUNT_UID>/<uid>/' \
+    -e 's#<ASSESSMENT_PRINCIPAL>#role/AssessmentRunner#' trust-policy.json)"
 aliyun ram AttachPolicyToRole --PolicyType System --PolicyName ReadOnlyAccess \
   --RoleName ReadOnlyAuditRole
 ```

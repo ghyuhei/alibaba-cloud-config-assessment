@@ -17,6 +17,9 @@ Alibaba Cloud 設定をセキュリティ・コスト・ベストプラクティ
 python3 -m py_compile scripts/*.py        # 構文
 python3 scripts/selftest.py               # オフライン回帰テスト(必須・全PASS)
 python3 scripts/render_report.py examples/findings.example.json -o /tmp/r.html  # スモーク
+terraform fmt -check deploy/assessment-role.tf
+terraform -chdir=deploy init -backend=false
+terraform -chdir=deploy validate
 ```
 
 - **変更には必ず selftest を追加/更新**する。マスク・ページング・検証・レポート構造はテストで固める。
@@ -28,6 +31,7 @@ python3 scripts/render_report.py examples/findings.example.json -o /tmp/r.html  
 
 - 既存コードに合わせる。型ヒント、簡潔なdocstring、防御的な入力検証。
 - 失敗・未取得・権限不足は握りつぶさず、`coverageGaps` / `EVIDENCE-*` / 警告として可視化する(「取れなかった」を「問題なし」にしない)。
+- Enterprise/CI実行では `collect_evidence.py --fail-on-coverage-gap` を使い、証跡欠落を終了コード2で品質ゲートにする。
 
 ## バージョニング
 

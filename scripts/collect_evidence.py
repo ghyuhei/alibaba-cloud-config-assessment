@@ -49,16 +49,17 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
 # temporary session; every call made with that session is still gated by the
 # read-only prefix check, so cross-account collection cannot modify anything.
 AUTH_ACTIONS = frozenset({"AssumeRole"})
-# Default cross-account role auto-created for accounts CREATED inside a Resource
-# Directory (invited accounts usually need a custom read-only role: --assume-role-name).
-DEFAULT_RD_ROLE = "ResourceDirectoryAccountAccessRole"
+# Default to the dedicated read-only role shipped in deploy/. The Resource
+# Directory auto-created ResourceDirectoryAccountAccessRole is AdministratorAccess
+# and must be an explicit operator choice, not the safe default.
+DEFAULT_RD_ROLE = "ReadOnlyAuditRole"
 READ_TIMEOUT_SECONDS = 90
 REGION_RE = re.compile(r"^[a-z]{2,}-[a-z0-9-]+$")
 # Conservative shape for dynamically-derived resource IDs / RAM logon names that
@@ -80,6 +81,15 @@ PERMISSION_DENIED_RE = re.compile(
     r"\bUnauthorized\b|STS\.Forbidden|Forbidden\.RAM",
     re.IGNORECASE,
 )
+EXPECTED_ABSENCE_RE = re.compile(
+    r"EntityNotExist\.(?:ResourceDirectory|Service)|resource directory .* not enabled",
+    re.IGNORECASE,
+)
+ROLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$")
+ROLE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9.@_-]{2,64}$")
+ACCOUNT_ID_RE = re.compile(r"^[0-9]{16,20}$")
+ACTIVE_MEMBER_STATUSES = frozenset({"CreateSuccess", "PromoteSuccess", "InviteSuccess"})
+OSS_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 # ossutil read-only subcommands we are willing to run.
 OSSUTIL_READONLY = {"ls", "stat", "bucket-policy"}
 
@@ -97,6 +107,17 @@ def is_allowed_action(action: str) -> bool:
 def is_safe_identifier(value: Any) -> bool:
     """True if a dynamically-derived id/name is safe to interpolate into a call."""
     return isinstance(value, str) and bool(SAFE_ID_RE.match(value))
+
+
+def is_allowed_ossutil_args(args: list[str]) -> bool:
+    """Allow only the exact read-only ossutil forms emitted by this collector."""
+    if args == ["ls", "-s"]:
+        return True
+    if len(args) == 2 and args[0] == "stat":
+        return bool(args[1].startswith("oss://") and OSS_BUCKET_RE.fullmatch(args[1][6:]))
+    if len(args) == 4 and args[:3] == ["bucket-policy", "--method", "get"]:
+        return bool(args[3].startswith("oss://") and OSS_BUCKET_RE.fullmatch(args[3][6:]))
+    return False
 
 
 def safe_path_part(part: str) -> str:
@@ -180,7 +201,7 @@ REGIONAL_STEPS: list[dict[str, Any]] = [
     {"label": "nlb/load-balancers", "product": "nlb", "action": "ListLoadBalancers",
      "params": {"MaxResults": 100}, "items": ("LoadBalancers",)},
     {"label": "rds/db-instances", "product": "rds", "action": "DescribeDBInstances",
-     "params": {"PageSize": 100}, "items": ("Items", "DBInstance")},
+     "params": {"MaxResults": 100}, "items": ("Items", "DBInstance")},
     {"label": "redis/instances", "product": "r-kvstore", "action": "DescribeInstances",
      "params": {"PageSize": 100}, "items": ("Instances", "KVStoreInstance")},
     {"label": "kms/keys", "product": "kms", "action": "ListKeys",
@@ -236,6 +257,12 @@ class Collector:
         parts = [safe_path_part(p) for p in (scope + label).split("/") if p] or ["command"]
         return self.raw.joinpath(*parts[:-1], f"{parts[-1]}.json")
 
+    def add_coverage_gap(self, gap: dict[str, Any], scope: str | None = None) -> None:
+        """Record an incomplete read with explicit account/organization scope."""
+        item = dict(gap)
+        item.setdefault("scope", scope or self._scope or "(management)")
+        self.coverage_gaps.append(item)
+
     # ----- command execution ---------------------------------------------
     def run_aliyun(self, label: str, product: str, action: str,
                    params: dict[str, Any] | None = None, region: str | None = None,
@@ -246,7 +273,7 @@ class Collector:
         if region:
             params.setdefault("RegionId", region)
 
-        cmd = ["aliyun", product, action]
+        cmd = ["aliyun", product, action, "--output", "json"]
         for key, value in params.items():
             cmd += [f"--{key}", str(value)]
         # Assumed-role temp creds go through the environment, never the command
@@ -285,10 +312,31 @@ class Collector:
                 record.update({"ok": False, "error": "timeout",
                                "timeoutSeconds": self.args.timeout, "attempts": attempts})
                 self._record_error(label, record)
+                if is_read_only_action(action):
+                    self.add_coverage_gap({
+                        "label": label, "region": region, "reason": "command-timeout",
+                        "detail": f"aliyun {product} {action} timed out after {self.args.timeout}s; "
+                                  "the requested evidence is unassessed.",
+                    })
                 return None
             except FileNotFoundError:
                 record.update({"ok": False, "error": "aliyun CLI not found on PATH"})
                 self._record_error(label, record)
+                if is_read_only_action(action):
+                    self.add_coverage_gap({
+                        "label": label, "region": region, "reason": "cli-not-found",
+                        "detail": "aliyun CLI was not found; the requested evidence is unassessed.",
+                    })
+                return None
+            except OSError as exc:
+                record.update({"ok": False, "error": f"aliyun execution failed: {exc}"})
+                self._record_error(label, record)
+                if is_read_only_action(action):
+                    self.add_coverage_gap({
+                        "label": label, "region": region, "reason": "cli-execution-error",
+                        "detail": f"aliyun could not be executed: {str(exc)[:300]}; "
+                                  "the requested evidence is unassessed.",
+                    })
                 return None
             # Retry only transient, server-side conditions (safe: read-only).
             if proc.returncode != 0 and RETRYABLE_RE.search(proc.stderr or "") \
@@ -297,30 +345,55 @@ class Collector:
                 continue
             break
 
+        stdout = proc.stdout or ""
         record["returncode"] = proc.returncode
         record["attempts"] = attempts
         record["stderr"] = self._scrub_secrets((proc.stderr or "").strip()[:4000])
-        record["ok"] = proc.returncode == 0
 
         data: Any = {}
-        if proc.stdout.strip():
+        output_error: str | None = None
+        if stdout.strip():
             try:
-                data = json.loads(proc.stdout)
+                data = json.loads(stdout)
             except json.JSONDecodeError:
-                data = {} if sensitive else {"rawStdout": self._scrub_secrets(proc.stdout[:20000])}
+                output_error = "non-json-output"
+                data = {} if sensitive else {"rawStdout": self._scrub_secrets(stdout[:20000])}
+        else:
+            output_error = "empty-json-output"
+
+        record["ok"] = proc.returncode == 0 and output_error is None
+        if proc.returncode != 0:
+            record["error"] = f"aliyun exited with status {proc.returncode}"
+        elif output_error:
+            record["error"] = output_error
         # Never persist credential material (AssumeRole returns a temp secret/token).
         record["data"] = "<redacted: credential material>" if sensitive else data
 
         self.commands.append({"label": label, "cmd": cmd, "region": region,
                               "returncode": proc.returncode, "ok": record["ok"]})
         if not record["ok"]:
-            self.errors.append({k: record[k] for k in ("label", "product", "action", "region", "stderr")})
+            self.errors.append({k: record.get(k) for k in
+                                ("label", "product", "action", "region", "stderr", "error")})
             # A permission-blocked read = "we couldn't see this" = coverage gap.
             if PERMISSION_DENIED_RE.search(record["stderr"]):
                 scope = self._scope or "(management)"
                 self._perm_denied[scope] = self._perm_denied.get(scope, 0) + 1
+            elif is_read_only_action(action) and proc.returncode != 0 \
+                    and not EXPECTED_ABSENCE_RE.search(record["stderr"]):
+                self.add_coverage_gap({
+                    "label": label, "region": region, "reason": "api-error",
+                    "returncode": proc.returncode,
+                    "detail": f"aliyun {product} {action} failed; this evidence is unassessed. "
+                              f"stderr: {record['stderr'][:500]}",
+                })
+            elif is_read_only_action(action) and output_error:
+                self.add_coverage_gap({
+                    "label": label, "region": region, "reason": output_error,
+                    "detail": "aliyun returned no usable JSON. The result is unusable for deterministic "
+                              "assessment and must not be interpreted as an empty/clean result.",
+                })
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
-        return data
+        return data if record["ok"] else None
 
     def _scrub_secrets(self, text: str) -> str:
         """Defense-in-depth: redact the EXACT active assumed-session secret/token
@@ -384,14 +457,19 @@ class Collector:
             if pages >= self.args.max_pages:
                 complete, reason = False, "page-limit"
                 break
+            if next_params == params:
+                complete, reason = False, "pagination-stalled"
+                break
             params = next_params
 
         if not complete:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": label, "region": region, "reason": reason,
                 "pagesFetched": pages, "itemsSoFar": len(merged),
                 "detail": (f"stopped at --max-pages={self.args.max_pages}; more pages remained"
                            if reason == "page-limit"
+                           else "pagination returned the same cursor repeatedly; the list may be incomplete"
+                           if reason == "pagination-stalled"
                            else "a page call failed mid-pagination; the list may be incomplete"),
             })
         # Only write an aggregate when we actually paged (>1); a single page is
@@ -442,7 +520,7 @@ class Collector:
             self.commands.append({"note": "dynamic: per-user ListAccessKeys/ListPoliciesForUser "
                                           "(per account, bounded by --max-ram-users)"})
 
-        if not self.args.regions and is_management:
+        if not self.args.regions and is_management and not (self.args.dry_run and self.args.all_regions):
             self._warn_no_regions()
         for region in self.args.regions:
             for step in REGIONAL_STEPS:
@@ -475,9 +553,10 @@ class Collector:
         # assumed-role env, so per-member OSS is collected only for the account
         # the operator is configured for (management).
         if self.args.include_oss and self._cred_env is None:
+            self._verify_oss_identity()
             self._collect_oss()
         elif self.args.include_oss and self._cred_env is not None:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": f"{self._scope}/oss", "reason": "member-oss-skipped",
                 "detail": "OSS(ossutil) は assumed-role の env 認証に非対応のため当該メンバーでは未収集。"
                           "当該アカウントの認証で ossutil を別途実行すること。",
@@ -502,11 +581,25 @@ class Collector:
         master = str(master) if master else None
         ident = self._load_raw("identity/caller-identity")
         current = str(ident.get("AccountId")) if isinstance(ident, dict) else None
-        accounts = _as_list(_dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account"))
-        if not accounts:
-            self.coverage_gaps.append({
+        accounts_data = self._load_raw("resourcedirectory/accounts")
+        if not isinstance(accounts_data, dict):
+            self.add_coverage_gap({
                 "label": "accounts", "reason": "no-member-list",
-                "detail": "ListAccounts が空/未取得。--rd-assess-members には管理/委任アカウントの権限が必要。"})
+                "detail": "ListAccounts が空/未取得。--rd-assess-members には管理/委任アカウントの権限が必要。"},
+                scope="organization")
+            return
+        member_value = _dig(accounts_data, "Accounts", "Account")
+        if member_value is None:
+            self.add_coverage_gap({
+                "label": "accounts", "reason": "malformed-member-list",
+                "detail": "ListAccounts succeeded but did not contain Accounts.Account; "
+                          "member coverage cannot be established.",
+            }, scope="organization")
+            return
+        accounts = _as_list(member_value)
+        if not accounts:
+            self.commands.append({"note": "members: Resource Directory has no member accounts; "
+                                          "management/current account only"})
             return
 
         members = [a for a in accounts if isinstance(a, dict)
@@ -514,11 +607,23 @@ class Collector:
         assessed = failed = skipped = 0
         for acct in members[: self.args.max_rd_accounts]:
             uid = str(acct.get("AccountId") or "")
-            if not is_safe_identifier(uid):
+            if not ACCOUNT_ID_RE.fullmatch(uid):
+                self.accounts.append({"accountId": uid or None, "result": "invalid-account-id",
+                                      "displayName": acct.get("DisplayName")})
+                self.add_coverage_gap({
+                    "label": "accounts/<invalid>", "reason": "invalid-account-id",
+                    "detail": f"ListAccounts returned an unusable AccountId: {uid!r}; member was not assessed.",
+                }, scope="organization")
+                failed += 1
                 continue
             status = acct.get("Status")
-            if status not in (None, "", "CreateSuccess", "PromoteSuccess"):
-                self.accounts.append({"accountId": uid, "result": "skipped", "status": status})
+            if status not in (None, "", *ACTIVE_MEMBER_STATUSES):
+                self.accounts.append({"accountId": uid, "result": "skipped-status", "status": status,
+                                      "displayName": acct.get("DisplayName")})
+                self.add_coverage_gap({
+                    "label": f"accounts/{uid}", "reason": "member-status",
+                    "detail": f"member status {status!r} is not assessable; the account was not assessed.",
+                }, scope=f"accounts/{uid}")
                 skipped += 1
                 continue
 
@@ -526,10 +631,11 @@ class Collector:
             if not creds:
                 self.accounts.append({"accountId": uid, "result": "assume-failed",
                                       "role": self.args.assume_role_name})
-                self.coverage_gaps.append({
+                self.add_coverage_gap({
                     "label": f"accounts/{uid}", "reason": "assume-failed",
                     "detail": f"AssumeRole '{self.args.assume_role_name}' 失敗。未評価=「問題なし」ではない。"
-                              "読み取り用ロールを当該アカウントに展開して再実行する。"})
+                              "読み取り用ロールを当該アカウントに展開して再実行する。"},
+                    scope=f"accounts/{uid}")
                 failed += 1
                 continue
 
@@ -540,10 +646,11 @@ class Collector:
                 got_uid = str(got.get("AccountId")) if isinstance(got, dict) else None
                 if got_uid != uid:
                     self.accounts.append({"accountId": uid, "result": "identity-mismatch", "got": got_uid})
-                    self.coverage_gaps.append({
+                    self.add_coverage_gap({
                         "label": f"accounts/{uid}", "reason": "identity-mismatch",
                         "detail": f"assumed session が AccountId={got_uid!r}(期待 {uid})に解決。env-credential が "
-                                  "有効でない可能性。データ誤帰属を防ぐためスキップ。"})
+                                  "有効でない可能性。データ誤帰属を防ぐためスキップ。"},
+                        scope=f"accounts/{uid}")
                     failed += 1
                     continue
                 self._collect_account_scope(is_management=False)
@@ -552,18 +659,24 @@ class Collector:
                 assessed += 1
             except Exception as exc:  # noqa: BLE001 - one member must never abort the whole RD scan
                 self.accounts.append({"accountId": uid, "result": "error", "error": str(exc)[:200]})
-                self.coverage_gaps.append({"label": f"accounts/{uid}", "reason": "collect-error",
-                                           "detail": f"unexpected error collecting member: {str(exc)[:200]}"})
+                self.add_coverage_gap({"label": f"accounts/{uid}", "reason": "collect-error",
+                                       "detail": f"unexpected error collecting member: {str(exc)[:200]}"},
+                                      scope=f"accounts/{uid}")
                 failed += 1
             finally:
                 self._scope = ""
                 self._cred_env = None
 
         if len(members) > self.args.max_rd_accounts:
-            self.coverage_gaps.append({
+            for acct in members[self.args.max_rd_accounts:]:
+                uid = str(acct.get("AccountId") or "") if isinstance(acct, dict) else ""
+                self.accounts.append({"accountId": uid or None, "result": "not-attempted-limit",
+                                      "displayName": acct.get("DisplayName") if isinstance(acct, dict) else None})
+            self.add_coverage_gap({
                 "label": "accounts", "reason": "account-limit",
                 "detail": f"{len(members)} members; first {self.args.max_rd_accounts} assessed "
-                          "(raise --max-rd-accounts)."})
+                          "(raise --max-rd-accounts)."},
+                scope="organization")
         self.commands.append({"note": f"members: {assessed} assessed / {failed} failed / {skipped} skipped "
                                       f"of {len(members)}"})
 
@@ -589,7 +702,9 @@ class Collector:
         if not self.args.all_regions or self.args.regions:
             return
         if self.args.dry_run:
-            self.commands.append({"note": "dynamic: DescribeRegions to enumerate all regions (--all-regions)"})
+            self.run_aliyun("meta/regions", "ecs", "DescribeRegions")
+            self.commands.append({"note": "dynamic: DescribeRegions expands --all-regions into regional read-only "
+                                          "calls; dry-run cannot know the final region list without network access."})
             return
         data = self.run_aliyun("meta/regions", "ecs", "DescribeRegions")
         regions = [r.get("RegionId") for r in _as_list(_dig(data, "Regions", "Region"))
@@ -617,7 +732,7 @@ class Collector:
                "load balancers, RDS/Redis, KMS, Config rules) were SKIPPED. This evidence set does "
                "NOT cover network exposure. Re-run with --regions or --all-regions.")
         print(f"[WARNING] {msg}", file=sys.stderr)
-        self.coverage_gaps.append({"label": "regional/*", "reason": "no-regions", "detail": msg})
+        self.add_coverage_gap({"label": "regional/*", "reason": "no-regions", "detail": msg})
         self.errors.append({"label": "coverage/regions", "error": msg})
 
     def _validate_registry(self) -> None:
@@ -632,7 +747,7 @@ class Collector:
             return
         users = _as_list(_dig(self._load_raw("ram/users"), "Users", "User"))
         if len(users) > self.args.max_ram_users:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": "ram/users-detail", "reason": "ram-user-limit",
                 "detail": f"{len(users)} RAM users; per-user AK/policy detail fetched for first "
                           f"{self.args.max_ram_users} only (raise --max-ram-users).",
@@ -643,6 +758,10 @@ class Collector:
                 continue
             if not is_safe_identifier(name):
                 self.errors.append({"label": "ram/users-detail", "error": f"skipped unsafe UserName: {name!r}"})
+                self.add_coverage_gap({
+                    "label": "ram/users-detail", "reason": "invalid-user-name",
+                    "detail": f"ListUsers returned an unusable UserName {name!r}; that user's details are unassessed.",
+                })
                 continue
             self.run_aliyun(f"ram/access-keys/{name}", "ram", "ListAccessKeys", {"UserName": name})
             self.run_aliyun(f"ram/policies-for-user/{name}", "ram", "ListPoliciesForUser", {"UserName": name})
@@ -652,7 +771,7 @@ class Collector:
         if not isinstance(groups, list):
             groups = []
         if len(groups) > self.args.max_sg_attributes:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": "ecs/sg-attribute", "region": region, "reason": "sg-attr-limit",
                 "detail": f"{len(groups)} security groups in {region}; rules expanded for first "
                           f"{self.args.max_sg_attributes} only (raise --max-sg-attributes). "
@@ -664,6 +783,11 @@ class Collector:
                 continue
             if not is_safe_identifier(sg_id):
                 self.errors.append({"label": "ecs/sg-attribute", "error": f"skipped unsafe SecurityGroupId: {sg_id!r}"})
+                self.add_coverage_gap({
+                    "label": "ecs/sg-attribute", "region": region, "reason": "invalid-security-group-id",
+                    "detail": f"DescribeSecurityGroups returned an unusable SecurityGroupId {sg_id!r}; "
+                              "its rules are unassessed.",
+                })
                 continue
             self.run_aliyun(f"ecs/sg-attribute/{region}/{sg_id}", "ecs",
                             "DescribeSecurityGroupAttribute",
@@ -680,7 +804,7 @@ class Collector:
         else:
             id_field, product, action, base = "InstanceId", "r-kvstore", "DescribeSecurityIps", "redis/security-ips"
         if len(instances) > self.args.max_db_instances:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": base, "region": region, "reason": "db-instance-limit",
                 "detail": f"{len(instances)} {kind} instances in {region}; IP whitelists fetched for first "
                           f"{self.args.max_db_instances} only (raise --max-db-instances). "
@@ -692,6 +816,11 @@ class Collector:
                 continue
             if not is_safe_identifier(db_id):
                 self.errors.append({"label": base, "error": f"skipped unsafe {id_field}: {db_id!r}"})
+                self.add_coverage_gap({
+                    "label": base, "region": region, "reason": "invalid-db-instance-id",
+                    "detail": f"the instance list returned an unusable {id_field} {db_id!r}; "
+                              "its IP whitelist is unassessed.",
+                })
                 continue
             self.run_aliyun(f"{base}/{region}/{db_id}", product, action, {id_field: db_id}, region=region)
 
@@ -718,6 +847,13 @@ class Collector:
             root = rd.get("RootFolderId") or _dig(rd, "ResourceDirectory", "RootFolderId")
         if not root:
             return
+        if not is_safe_identifier(root):
+            self.add_coverage_gap({
+                "label": "resourcedirectory/folders", "reason": "invalid-root-folder-id",
+                "detail": f"GetResourceDirectory returned an unusable RootFolderId {root!r}; "
+                          "folder hierarchy and inherited Control Policies are unassessed.",
+            }, scope="organization")
+            return
         seen: set[str] = set()
         queue: list[str] = [root]
         count = 0
@@ -734,6 +870,12 @@ class Collector:
                 fid = fd.get("FolderId") if isinstance(fd, dict) else None
                 if fid:
                     queue.append(fid)
+        if queue:
+            self.add_coverage_gap({
+                "label": "resourcedirectory/folders", "reason": "folder-limit",
+                "detail": f"folder recursion stopped at --max-folders={self.args.max_folders}; "
+                          f"at least {len(queue)} folder(s) remained queued.",
+            }, scope="organization")
 
     def _expand_control_policy_attachments(self) -> None:
         """For every folder and account, list which Control Policies are attached
@@ -750,13 +892,17 @@ class Collector:
                        if isinstance(a, dict) and a.get("AccountId")]
         targets = list(dict.fromkeys(self._cp_targets + account_ids))  # de-dup, keep order
         if len(targets) > self.args.max_cp_targets:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": "control-policy/attachments", "reason": "cp-target-limit",
                 "detail": f"{len(targets)} folders/accounts; attachments fetched for first "
                           f"{self.args.max_cp_targets} (raise --max-cp-targets).",
             })
         for target in targets[: self.args.max_cp_targets]:
             if not is_safe_identifier(target):
+                self.add_coverage_gap({
+                    "label": "control-policy/attachments", "reason": "invalid-cp-target-id",
+                    "detail": f"an unusable Control Policy target ID {target!r} was skipped.",
+                }, scope="organization")
                 continue
             self.run_aliyun(f"control-policy/attachments/{target}", "resourcemanager",
                             "ListControlPolicyAttachmentsForTarget", {"TargetId": target})
@@ -770,13 +916,26 @@ class Collector:
         except (json.JSONDecodeError, OSError):
             return None
 
+    def _load_raw_in_scope(self, scope: str, label: str) -> Any:
+        old_scope = self._scope
+        self._scope = scope
+        try:
+            return self._load_raw(label)
+        finally:
+            self._scope = old_scope
+
     # ----- OSS (best-effort via ossutil, read-only only) ------------------
     def _collect_oss(self) -> None:
         note = {"tool": "ossutil", "readonlySubcommands": sorted(OSSUTIL_READONLY),
+                "identityCaveat": "ossutil uses its own credential/config store. Compare "
+                                  "raw/oss/_aliyun-caller-before-ossutil.json with the ossutil "
+                                  "configured account before attributing OSS evidence.",
+                "aliyunCallerEvidence": "raw/oss/_aliyun-caller-before-ossutil.json",
                 "caveat": "Block Public Access status is NOT available via ossutil; "
                           "verify via OSS API GetBucketPublicAccessBlock."}
         if self.args.dry_run:
-            note["plannedCommands"] = ["ossutil ls", "ossutil stat oss://<bucket> (per bucket)",
+            note["plannedCommands"] = ["aliyun sts GetCallerIdentity --output json (caller before ossutil)",
+                                       "ossutil ls", "ossutil stat oss://<bucket> (per bucket)",
                                        "ossutil bucket-policy --method get oss://<bucket>"]
             self.save("raw/oss/_plan.json", note)
             return
@@ -784,13 +943,31 @@ class Collector:
             note["status"] = "ossutil not found on PATH; OSS skipped"
             self.save("raw/oss/_plan.json", note)
             self.errors.append({"label": "oss", "error": "ossutil not found"})
+            self.add_coverage_gap({
+                "label": "oss", "reason": "ossutil-not-found",
+                "detail": "OSS collection was requested but ossutil was not found; OSS is unassessed.",
+            })
             return
         listing = self._run_ossutil("oss/ls", ["ls", "-s"])
-        note["status"] = "collected"
+        note["status"] = "collected" if listing is not None else "collection failed"
         self.save("raw/oss/_plan.json", note)
-        buckets = re.findall(r"oss://([^\s/]+)", listing or "")
+        if listing is None:
+            return
+        self.advisories.append(
+            "OSS evidence was collected via ossutil, whose credentials are independent from aliyun CLI; "
+            "compare raw/oss/_aliyun-caller-before-ossutil.json with ossutil configuration before "
+            "treating OSS data as belonging to the assessed account.")
+        discovered = sorted(set(re.findall(r"oss://([^\s/]+)", listing)))
+        buckets = [bucket for bucket in discovered if OSS_BUCKET_RE.fullmatch(bucket)]
+        invalid_buckets = [bucket for bucket in discovered if not OSS_BUCKET_RE.fullmatch(bucket)]
+        if invalid_buckets:
+            self.add_coverage_gap({
+                "label": "oss/buckets", "reason": "invalid-bucket-name",
+                "detail": f"ossutil output contained {len(invalid_buckets)} unusable bucket name(s); "
+                          "those buckets were not inspected.",
+            })
         if len(buckets) > self.args.max_oss_buckets:
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": "oss/buckets", "reason": "bucket-limit",
                 "detail": f"{len(buckets)} buckets found; only first {self.args.max_oss_buckets} "
                           "inspected (raise --max-oss-buckets). A public bucket may be unexamined.",
@@ -801,52 +978,110 @@ class Collector:
                 self._run_ossutil(f"oss/policy/{bucket}", ["bucket-policy", "--method", "get",
                                                             f"oss://{bucket}"])
 
+    def _verify_oss_identity(self) -> None:
+        """ossutil uses a separate credential store. Capture the aliyun caller
+        identity immediately before OSS collection so reviewers can catch account
+        drift instead of attributing OSS evidence to the wrong account."""
+        self.run_aliyun("oss/_aliyun-caller-before-ossutil", "sts", "GetCallerIdentity")
+
     def _run_ossutil(self, label: str, ossutil_args: list[str]) -> str | None:
-        if ossutil_args[0] not in OSSUTIL_READONLY:
-            raise ValueError(f"refusing non-read-only ossutil subcommand: {ossutil_args[0]}")
+        if not is_allowed_ossutil_args(ossutil_args):
+            raise ValueError(f"refusing unsafe or unsupported ossutil arguments: {ossutil_args!r}")
         cmd = ["ossutil", *ossutil_args]
         record: dict[str, Any] = {"label": label, "cmd": cmd,
                                   "started": dt.datetime.now(dt.timezone.utc).isoformat()}
         try:
             proc = subprocess.run(cmd, check=False, text=True, capture_output=True,
                                   timeout=self.args.timeout)
-        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        except (subprocess.TimeoutExpired, OSError) as exc:
             record.update({"ok": False, "error": str(exc)})
             self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
             self.errors.append({"label": label, "error": str(exc)})
+            self.add_coverage_gap({
+                "label": label, "reason": "ossutil-execution-error",
+                "detail": f"ossutil read failed: {str(exc)[:300]}; this OSS evidence is unassessed.",
+            })
             return None
         record.update({"returncode": proc.returncode, "ok": proc.returncode == 0,
                        "stdout": proc.stdout[:20000], "stderr": (proc.stderr or "").strip()[:2000]})
         self.save(str(self.raw_path_for(label).relative_to(self.out)), record)
         if proc.returncode != 0:
             self.errors.append({"label": label, "stderr": record["stderr"]})
+            self.add_coverage_gap({
+                "label": label, "reason": "ossutil-error", "returncode": proc.returncode,
+                "detail": f"ossutil read failed; this OSS evidence is unassessed. "
+                          f"stderr: {record['stderr'][:500]}",
+            })
+            return None
         return proc.stdout
 
     def _write_cost_candidates(self) -> None:
         """Auto-surface obvious cost-reduction candidates (idle EIPs / unattached
         disks) from already-collected data, so COST-* findings with a numeric
         estimatedMonthlySavings can be created and totaled in the report. Covers
-        the management/current scope; members are under raw/accounts/<uid>/."""
+        both the management/current scope and assessed members under
+        raw/accounts/<uid>/."""
         if self.args.dry_run:
             return
+        identity = self._load_raw("identity/caller-identity")
+        account_id = str(identity.get("AccountId")) if isinstance(identity, dict) and identity.get("AccountId") else None
+        scopes: list[dict[str, Any]] = [{
+            "name": "management/current account",
+            "rawScope": "",
+            "accountId": account_id,
+            "rawPath": "raw/",
+        }]
+        for acct in self.accounts:
+            uid = str(acct.get("accountId") or "")
+            if acct.get("result") == "assessed" and is_safe_identifier(uid):
+                scopes.append({
+                    "name": f"account {uid}",
+                    "rawScope": f"accounts/{uid}",
+                    "accountId": uid,
+                    "displayName": acct.get("displayName"),
+                    "rawPath": f"raw/accounts/{uid}/",
+                })
+
         by_region: dict[str, dict[str, int]] = {}
+        by_scope: list[dict[str, Any]] = []
         idle_eips = unattached_disks = 0
-        for region in self.args.regions:
-            eips = _as_list(_dig(self._load_raw(f"vpc/eip-addresses/{region}"), "EipAddresses", "EipAddress"))
-            disks = _as_list(_dig(self._load_raw(f"ecs/disks/{region}"), "Disks", "Disk"))
-            r_eips = sum(1 for e in eips if isinstance(e, dict) and str(e.get("Status")) == "Available")
-            r_disks = sum(1 for d in disks if isinstance(d, dict) and str(d.get("Status")) == "Available")
-            if r_eips or r_disks:
-                by_region[region] = {"idleEips": r_eips, "unattachedDisks": r_disks}
-            idle_eips += r_eips
-            unattached_disks += r_disks
+        for scope in scopes:
+            scope_regions: dict[str, dict[str, int]] = {}
+            scope_eips = scope_disks = 0
+            for region in self.args.regions:
+                raw_scope = str(scope["rawScope"])
+                eips = _as_list(_dig(self._load_raw_in_scope(raw_scope, f"vpc/eip-addresses/{region}"),
+                                     "EipAddresses", "EipAddress"))
+                disks = _as_list(_dig(self._load_raw_in_scope(raw_scope, f"ecs/disks/{region}"),
+                                      "Disks", "Disk"))
+                r_eips = sum(1 for e in eips if isinstance(e, dict) and str(e.get("Status")) == "Available")
+                r_disks = sum(1 for d in disks if isinstance(d, dict) and str(d.get("Status")) == "Available")
+                if r_eips or r_disks:
+                    scope_regions[region] = {"idleEips": r_eips, "unattachedDisks": r_disks}
+                    agg = by_region.setdefault(region, {"idleEips": 0, "unattachedDisks": 0})
+                    agg["idleEips"] += r_eips
+                    agg["unattachedDisks"] += r_disks
+                scope_eips += r_eips
+                scope_disks += r_disks
+            if scope_eips or scope_disks:
+                by_scope.append({
+                    "scope": scope["name"],
+                    "accountId": scope.get("accountId"),
+                    "displayName": scope.get("displayName"),
+                    "rawPath": scope["rawPath"],
+                    "totals": {"idleEips": scope_eips, "unattachedDisks": scope_disks},
+                    "byRegion": scope_regions,
+                })
+            idle_eips += scope_eips
+            unattached_disks += scope_disks
         if idle_eips or unattached_disks:
             self.save("cost-candidates.json", {
-                "scope": "management/current account",
+                "scope": "resource-directory" if len(scopes) > 1 else "management/current account",
                 "totals": {"idleEips": idle_eips, "unattachedDisks": unattached_disks},
                 "byRegion": by_region,
+                "byScope": by_scope,
                 "hint": "Create COST-* findings with estimatedMonthlySavings (number) and report.currency "
-                        "so the report totals the monthly saving. Verify amounts with BSS before asserting. "
+                        "so the report totals monthly and annualized savings. Verify amounts with BSS before asserting. "
                         "Idle EIP / unattached disk は owner・用途・固定IP依存を確認してから削減提案する。",
             })
 
@@ -863,7 +1098,7 @@ class Collector:
         # One coverage gap per scope with permission-denied reads (so coverageComplete
         # cannot say 'complete' while reads were blocked, without flooding the list).
         for scope, count in sorted(self._perm_denied.items()):
-            self.coverage_gaps.append({
+            self.add_coverage_gap({
                 "label": f"{scope}/permissions", "reason": "permission-denied", "scope": scope,
                 "deniedReads": count,
                 "detail": f"{count} read(s) in {scope} were permission-denied (Forbidden/NoPermission). "
@@ -903,13 +1138,17 @@ class Collector:
             members = self.accounts
             assessed = sum(1 for a in members if a.get("result") == "assessed")
             all_accounts = _as_list(_dig(self._load_raw("resourcedirectory/accounts"), "Accounts", "Account"))
-            in_directory = len(all_accounts) if all_accounts else None
+            directory_ids = {str(a.get("AccountId")) for a in all_accounts
+                             if isinstance(a, dict) and a.get("AccountId")}
+            if account_id:
+                directory_ids.add(str(account_id))
+            in_directory = len(directory_ids) if directory_ids else None
             unassessed = [a for a in members if a.get("result") != "assessed"]
             self.save("accounts-index.json", {
                 "assessedAccountId": account_id,
                 "managementRawPath": "raw/ (root)",
                 "accountsInDirectory": in_directory,
-                "managementAssessed": True,
+                "managementAssessed": bool(account_id),
                 "memberAssessedCount": assessed,
                 "members": members,
                 "rawLayout": "raw/accounts/<uid>/ per member; management account at raw/ root",
@@ -997,12 +1236,16 @@ def _next_page_params(data: dict[str, Any], params: dict[str, Any]) -> dict[str,
         nxt.pop("PageNumber", None)
         nxt.pop("Marker", None)
         return nxt
-    if data.get("IsTruncated") and isinstance(data.get("Marker"), str) and data["Marker"]:
+    marker = data.get("NextMarker") or data.get("Marker")
+    if data.get("IsTruncated") and isinstance(marker, str) and marker:
         nxt = dict(params)
-        nxt["Marker"] = data["Marker"]
+        nxt["Marker"] = marker
         return nxt
     total = _to_int(data.get("TotalCount"))
-    size = _to_int(data.get("PageSize")) or _to_int(params.get("PageSize"))
+    if total is None:
+        total = _to_int(data.get("TotalRecordCount"))
+    size = _to_int(params.get("PageSize")) or _to_int(data.get("PageSize")) \
+        or _to_int(data.get("PageRecordCount"))
     pnum = _to_int(data.get("PageNumber")) or _to_int(params.get("PageNumber")) or 1
     if total is not None and size and pnum * size < total:
         nxt = dict(params)
@@ -1055,6 +1298,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-retries", type=int, default=3,
                    help="Retries for transient throttling/5xx (read-only, safe).")
     p.add_argument("--timeout", type=int, default=READ_TIMEOUT_SECONDS)
+    p.add_argument("--fail-on-coverage-gap", action="store_true",
+                   help="After writing all artifacts, exit 2 when any coverage gap exists (CI gate).")
     args = p.parse_args(argv)
 
     args.regions = [r.strip() for r in args.regions.split(",") if r.strip()]
@@ -1065,9 +1310,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.include_oss = True
     if args.rd_assess_members:
         args.include_rd_members = True  # need the member list to iterate
-    if not is_safe_identifier(args.assume_role_name):
+    if not ROLE_NAME_RE.fullmatch(args.assume_role_name):
         p.error(f"invalid --assume-role-name: {args.assume_role_name!r}")
-    if not is_safe_identifier(args.role_session_name):
+    if not ROLE_SESSION_NAME_RE.fullmatch(args.role_session_name):
         p.error(f"invalid --role-session-name: {args.role_session_name!r}")
     if args.max_pages < 1:
         p.error("--max-pages must be >= 1")
@@ -1079,6 +1324,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--max-cp-targets must be >= 1")
     if args.max_db_instances < 1:
         p.error("--max-db-instances must be >= 1")
+    for name in ("max_ram_users", "max_folders", "max_sg_attributes", "max_oss_buckets", "timeout"):
+        if getattr(args, name) < 1:
+            p.error(f"--{name.replace('_', '-')} must be >= 1")
     return args
 
 
@@ -1097,6 +1345,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"evidence written to {where} "
               f"({len(collector.commands)} commands, {len(collector.errors)} errors)")
+    if args.fail_on_coverage_gap and collector.coverage_gaps:
+        return 2
     return 0
 
 

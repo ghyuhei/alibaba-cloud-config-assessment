@@ -24,16 +24,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import html
 import json
+import math
 import pathlib
 import re
 import sys
 from typing import Any
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 SCHEMA_VERSION = "1.0"
 SEVERITIES = ["Critical", "High", "Medium", "Low", "Info"]
 _SEV_LOOKUP = {s.lower(): s for s in SEVERITIES}
@@ -97,13 +99,15 @@ def _ipv4_is_global(octets: tuple[int, int, int, int]) -> bool:
 
 def _ipv6_is_global(raw: str) -> bool:
     s = raw.lower()
-    first = s.split(":")[0]
+    parts = s.split(":")
+    first = parts[0]
     if not re.fullmatch(r"[0-9a-f]{1,4}", first):
         return False  # leading "::" (::, ::1, ::/0 …) → not global
     value = int(first, 16)
     if value < 0x2000 or value > 0x3fff:
         return False  # only 2000::/3 is IANA global-unicast (real public IPv6)
-    if s.startswith("2001:db8"):
+    second = parts[1] if len(parts) > 1 else ""
+    if value == 0x2001 and re.fullmatch(r"[0-9a-f]{1,4}", second) and int(second, 16) == 0x0DB8:
         return False  # documentation 2001:db8::/32
     return True
 
@@ -143,7 +147,7 @@ def mask_data(obj: Any) -> Any:
     if isinstance(obj, list):
         return [mask_data(v) for v in obj]
     if isinstance(obj, dict):
-        return {k: mask_data(v) for k, v in obj.items()}
+        return {mask_value(str(k)): mask_data(v) for k, v in obj.items()}
     return obj
 
 
@@ -170,22 +174,68 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(findings, list):
         raise SystemExit("'findings' は配列である必要があります。")
 
+    schema_version = data.get("schemaVersion", SCHEMA_VERSION)
+    if not isinstance(schema_version, str):
+        warnings.append("'schemaVersion' は文字列で指定してください。")
+    elif schema_version != SCHEMA_VERSION:
+        warnings.append(f"未対応の schemaVersion '{schema_version}'（対応版: {SCHEMA_VERSION}）。")
+
     report = data.get("report")
-    if not isinstance(report, dict):
+    if report is not None and not isinstance(report, dict):
+        warnings.append("'report' はオブジェクトで指定してください。空として扱います。")
         report = {}
+    report = {} if not isinstance(report, dict) else dict(report)
     report.setdefault("title", "Alibaba Cloud 設定評価レポート")
     report.setdefault("generatedAt", dt.date.today().isoformat())
+    for field in ("title", "generatedAt", "reportId", "target", "evidenceLocation",
+                  "expectedStateBasis", "constraints", "assessor", "currency"):
+        if field in report and not isinstance(report[field], str):
+            warnings.append(f"report.{field} は文字列で指定してください。")
+    for field, allowed in (
+        ("partition", {"china", "international"}),
+        ("scope", {"single-account", "resource-directory"}),
+        ("assessmentType", {"artifact", "live", "delta", "remediation"}),
+    ):
+        if field in report and (not isinstance(report[field], str) or report[field] not in allowed):
+            warnings.append(f"report.{field} は {sorted(allowed)} のいずれかで指定してください。")
+    regions = report.get("regions")
+    if regions is not None and (not isinstance(regions, list)
+                                or any(not isinstance(region, str) for region in regions)):
+        warnings.append("report.regions は文字列配列で指定してください。")
 
     summary = data.get("summary")
-    if not isinstance(summary, dict):
+    if summary is not None and not isinstance(summary, dict):
+        warnings.append("'summary' はオブジェクトで指定してください。空として扱います。")
         summary = {}
+    summary = {} if not isinstance(summary, dict) else dict(summary)
+    if "overview" in summary and not isinstance(summary["overview"], str):
+        warnings.append("summary.overview は文字列で指定してください。")
+    for field in ("topRisks", "immediateActions"):
+        if field in summary and (not isinstance(summary[field], list)
+                                 or any(not isinstance(item, str) for item in summary[field])):
+            warnings.append(f"summary.{field} は文字列配列で指定してください。")
 
     coverage = data.get("coverage")
     if coverage is not None and not isinstance(coverage, dict):
         warnings.append("'coverage' はオブジェクトである必要があります。無視します。")
         coverage = None
-    if not isinstance(coverage, dict):
-        coverage = {}
+    coverage = {} if not isinstance(coverage, dict) else dict(coverage)
+    for field in ("accountsAssessed", "accountsTotal"):
+        value = coverage.get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            warnings.append(f"coverage.{field} は0以上の整数で指定してください。")
+    if isinstance(coverage.get("accountsAssessed"), int) \
+            and isinstance(coverage.get("accountsTotal"), int) \
+            and coverage["accountsAssessed"] > coverage["accountsTotal"]:
+        warnings.append("coverage.accountsAssessed が accountsTotal を超えています。")
+    if "unassessedAccounts" in coverage and (
+            not isinstance(coverage["unassessedAccounts"], list)
+            or any(not isinstance(item, str) for item in coverage["unassessedAccounts"])):
+        warnings.append("coverage.unassessedAccounts は文字列配列で指定してください。")
+    if "incomplete" in coverage and not isinstance(coverage["incomplete"], bool):
+        warnings.append("coverage.incomplete は true/false で指定してください。")
+    if "notes" in coverage and not isinstance(coverage["notes"], str):
+        warnings.append("coverage.notes は文字列で指定してください。")
 
     seen_ids: set[str] = set()
     norm_findings: list[dict[str, Any]] = []
@@ -193,13 +243,29 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         if not isinstance(finding, dict):
             warnings.append(f"findings[{idx}] はオブジェクトではないためスキップしました。")
             continue
+        finding = dict(finding)
+        if not finding.get("id"):
+            warnings.append(f"findings[{idx}]: 必須の id がないため自動採番しました。")
+        elif not isinstance(finding["id"], str):
+            warnings.append(f"findings[{idx}]: id は文字列で指定してください。")
+        if not finding.get("severity"):
+            warnings.append(f"findings[{idx}]: 必須の severity がないため Info として扱います。")
+        if not finding.get("title"):
+            warnings.append(f"findings[{idx}]: 必須の title がないため '(untitled)' として扱います。")
+        elif not isinstance(finding["title"], str):
+            warnings.append(f"findings[{idx}]: title は文字列で指定してください。")
         fid = str(finding.get("id") or f"F-{idx + 1:03d}")
         if fid in seen_ids:
-            warnings.append(f"finding id が重複しています: {fid}（レビュー状態のキーが衝突します。修正推奨）")
+            original = fid
+            suffix = 2
+            while f"{original}-dup{suffix}" in seen_ids:
+                suffix += 1
+            fid = f"{original}-dup{suffix}"
+            warnings.append(f"finding id が重複しています: {original}（状態衝突を避けるため {fid} に補正）。")
         seen_ids.add(fid)
         finding["id"] = fid
 
-        if not _ID_RE.match(fid):
+        if not _ID_RE.fullmatch(fid) or len(fid) > 128:
             warnings.append(f"{fid}: id に推奨外の文字。アンカー/ディープリンクが壊れる可能性（[A-Za-z0-9._:-] を推奨）。")
 
         sev_raw = str(finding.get("severity") or "Info")
@@ -246,17 +312,23 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
         if tags is not None and (not isinstance(tags, list) or any(not isinstance(x, str) for x in tags)):
             warnings.append(f"{fid}: tags は文字列配列で指定してください。")
 
-        acct = finding.get("account")
-        if acct is not None and not isinstance(acct, str):
-            warnings.append(f"{fid}: account は文字列(アカウントUID/表示名)で指定してください。")
-
-        ftype = finding.get("findingType")
-        if ftype is not None and not isinstance(ftype, str):
-            warnings.append(f"{fid}: findingType は文字列(横断集約用のslug)で指定してください。")
-
         ems = finding.get("estimatedMonthlySavings")
-        if ems is not None and (isinstance(ems, bool) or not isinstance(ems, (int, float))):
-            warnings.append(f"{fid}: estimatedMonthlySavings は数値(月額削減見込み)で指定してください。")
+        if ems is not None and (
+                isinstance(ems, bool)
+                or not isinstance(ems, (int, float))
+                or (isinstance(ems, float) and not math.isfinite(ems))
+                or ems < 0):
+            warnings.append(f"{fid}: estimatedMonthlySavings は0以上の有限数(月額削減見込み)で指定してください。")
+            finding.pop("estimatedMonthlySavings", None)
+
+        string_fields = (
+            "domain", "account", "findingType", "scope", "evidence", "current", "expected",
+            "gap", "risk", "businessImpact", "priorityReason", "remediation", "validation",
+            "owner", "source", "estimatedSavings",
+        )
+        for field in string_fields:
+            if field in finding and not isinstance(finding[field], str):
+                warnings.append(f"{fid}: {field} は文字列で指定してください。")
 
         norm_findings.append(finding)
 
@@ -264,12 +336,17 @@ def normalize(data: Any) -> tuple[dict[str, Any], list[str]]:
     for finding in norm_findings:
         rel = finding.get("relatedTo")
         if isinstance(rel, list):
+            string_rel = [item for item in rel if isinstance(item, str)]
+            if finding["id"] in string_rel:
+                warnings.append(f"{finding['id']}: relatedTo に自分自身が含まれています。")
+            if len(string_rel) != len(set(string_rel)):
+                warnings.append(f"{finding['id']}: relatedTo に重複IDがあります。")
             for rid in rel:
                 if isinstance(rid, str) and rid not in seen_ids:
                     warnings.append(f"{finding['id']}: relatedTo の '{rid}' に対応する finding がありません（リンク切れ）。")
 
     out = {
-        "schemaVersion": data.get("schemaVersion", SCHEMA_VERSION),
+        "schemaVersion": schema_version,
         "report": report,
         "summary": summary,
         "coverage": coverage,
@@ -284,7 +361,9 @@ def compute_report_id(data: dict[str, Any]) -> str:
     removed. An explicit report.reportId pins it across title/date changes."""
     report = data["report"]
     if report.get("reportId"):
-        return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(report["reportId"]))[:64]
+        cleaned = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(report["reportId"]))[:64]
+        if cleaned:
+            return cleaned
     seed = f"{report.get('title')}|{report.get('generatedAt')}|{report.get('target', '')}"
     # Non-security: a short, stable localStorage key, not an integrity/auth digest.
     return hashlib.sha1(seed.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
@@ -296,9 +375,22 @@ def build_html(data: dict[str, Any], mask_default: bool) -> str:
     data["__maskDefault"] = bool(mask_default)
     data["__renderedAt"] = dt.datetime.now().isoformat(timespec="seconds")
 
-    payload = escape_for_script(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    try:
+        json_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"レポートデータをJSON化できません: {exc}") from exc
+    payload = escape_for_script(json_text)
     title = html.escape(str(data["report"].get("title")))
-    return _TEMPLATE.replace("__TITLE__", title).replace("__REPORT_DATA__", payload)
+    rendered = _TEMPLATE.replace("__TITLE__", title).replace("__REPORT_DATA__", payload)
+    main_script = re.search(r"<script>(\n\(function\(\).*?)</script>", rendered, re.S)
+    if main_script is None:
+        raise RuntimeError("internal error: executable report script not found")
+    digest = base64.b64encode(hashlib.sha256(main_script.group(1).encode("utf-8")).digest()).decode("ascii")
+    return rendered.replace("__SCRIPT_HASH__", digest)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"JSON標準外の数値定数は使用できません: {value}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -320,8 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     if not src.is_file():
         raise SystemExit(f"入力が見つかりません: {src}")
     try:
-        raw = json.loads(src.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        raw = json.loads(src.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise SystemExit(f"JSON解析に失敗しました: {exc}") from exc
 
     data, warnings = normalize(raw)
@@ -357,7 +449,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__SCRIPT_HASH__'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>__TITLE__</title>
 <style>
   :root{
@@ -380,6 +472,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   button,select,input[type=search]{font:inherit;border:1px solid var(--line);background:#fff;color:var(--ink);
     border-radius:8px;padding:6px 10px;cursor:pointer}
   button:hover{border-color:var(--accent)}
+  button:disabled{cursor:not-allowed;opacity:.55}
   button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
   .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:8px 0 4px}
   .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
@@ -525,6 +618,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <div class="toast" id="toast"></div>
 
 <script type="application/json" id="report-data">__REPORT_DATA__</script>
+<script type="application/json" id="initial-review-state">{}</script>
 <script>
 (function(){
   "use strict";
@@ -541,6 +635,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   var STATUS_CLASS = {"未対応":"st-open","トリアージ中":"st-triage","対応中":"st-prog","リスク受容":"st-accept","対応済み":"st-done","対象外":"st-na"};
   var STATUS_RANK = {"未対応":0,"トリアージ中":1,"対応中":2,"リスク受容":3,"対象外":4,"対応済み":5};
   var findings = Array.isArray(DATA.findings) ? DATA.findings : [];
+  var FINDING_IDS = Object.create(null);
+  findings.forEach(function(f){ FINDING_IDS[String(f.id)] = true; });
   var masking = DATA.__maskDefault === true;
   var collapsed = false;
 
@@ -568,11 +664,12 @@ _TEMPLATE = r"""<!DOCTYPE html>
   }
   function ipv6IsGlobal(s){
     s=s.toLowerCase();
-    var first=s.split(":")[0];
+    var parts=s.split(":"),first=parts[0];
     if(!/^[0-9a-f]{1,4}$/.test(first)) return false;            // leading ':' (::, ::1 …) → not global
     var v=parseInt(first,16);
     if(isNaN(v)||v<0x2000||v>0x3fff) return false;              // only 2000::/3 global unicast
-    if(s.indexOf("2001:db8")===0) return false;                // documentation 2001:db8::/32
+    var second=parts.length>1?parts[1]:"";
+    if(v===0x2001&&/^[0-9a-f]{1,4}$/.test(second)&&parseInt(second,16)===0x0db8) return false; // 2001:db8::/32
     return true;
   }
   function maskText(t){
@@ -587,11 +684,15 @@ _TEMPLATE = r"""<!DOCTYPE html>
   function setText(el,t){ el.textContent = maskText(t==null?"":String(t)); return el; }
 
   // ---- review state -------------------------------------------------------
-  var state = {};
+  var state = Object.create(null);
+  function mergeState(raw){
+    if(!raw||typeof raw!=="object"||Array.isArray(raw)) return;
+    Object.keys(raw).forEach(function(k){ if(FINDING_IDS[k]) state[k]=sanitizeEntry(raw[k]); });
+  }
   (function load(){
     var initEl = document.getElementById("initial-review-state");
-    if(initEl){ try{ Object.assign(state, JSON.parse(initEl.textContent)||{}); }catch(e){} }
-    try{ var ls=localStorage.getItem(STORAGE_KEY); if(ls) Object.assign(state, JSON.parse(ls)||{}); }catch(e){}
+    if(initEl){ try{ mergeState(JSON.parse(initEl.textContent)||{}); }catch(e){} }
+    try{ var ls=localStorage.getItem(STORAGE_KEY); if(ls) mergeState(JSON.parse(ls)||{}); }catch(e){}
   })();
   // Coerce any stored entry to a known-good shape: an unknown status (corrupt
   // localStorage or a hand-edited import) must never break counts/sorting.
@@ -622,6 +723,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
 
   function renderMeta(){
     var r = DATA.report||{}, bits=[];
+    var title=maskText(String(r.title||"Alibaba Cloud 設定評価レポート"));
+    $("hTitle").textContent=title; document.title=title;
     function add(label,val){ if(val) bits.push(label+": "+maskText(String(val))); }
     add("評価日", r.generatedAt); add("Partition", r.partition); add("Scope", r.scope);
     add("種別", r.assessmentType); add("対象", r.target);
@@ -640,7 +743,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   }
   function renderPillarBar(){
     var bar=$("pillarBar"); if(!bar) return; bar.textContent="";
-    var counts={}; findings.forEach(function(f){ var p=f.pillar||"(未分類)"; counts[p]=(counts[p]||0)+1; });
+    var counts=Object.create(null); findings.forEach(function(f){ var p=f.pillar||"(未分類)"; counts[p]=(counts[p]||0)+1; });
     var labels={security:"セキュリティ",cost:"コスト","best-practice":"ベストプラクティス"};
     Object.keys(counts).sort().forEach(function(k){ var s=ce("span"); var b=ce("b");
       b.textContent=(labels[k]||k)+": "; s.appendChild(b); s.appendChild(document.createTextNode(counts[k]+"件")); bar.appendChild(s); });
@@ -671,12 +774,12 @@ _TEMPLATE = r"""<!DOCTYPE html>
   }
   function renderRollup(){
     var panel=$("rollupPanel"); if(!panel) return;
-    var accts={}; findings.forEach(function(f){ if(f.account) accts[f.account]=1; });
+    var accts=Object.create(null); findings.forEach(function(f){ if(f.account) accts[f.account]=1; });
     var typed=findings.filter(function(f){ return f.findingType; });
     if(Object.keys(accts).length<2 || !typed.length){ panel.hidden=true; return; }
     panel.hidden=false; panel.textContent="";
     var h=ce("h2"); h.textContent="横断サマリ: 影響の広い設定(アカウント横断)"; panel.appendChild(h);
-    var groups={};
+    var groups=Object.create(null);
     typed.forEach(function(f){ var k=String(f.findingType);
       if(!groups[k]) groups[k]={type:k,accts:{},count:0,sev:"Info"};
       var g=groups[k]; if(f.account) g.accts[f.account]=1; g.count++;
@@ -702,8 +805,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
       if(typeof v==="number" && isFinite(v) && v>0){ total+=v; n++; } });
     if(total<=0) return;   // only show when there is a quantified saving
     var cur=(DATA.report&&DATA.report.currency)||"";
+    var annual=total*12;
     var div=ce("div","banner cost");
-    var b=ce("b"); b.textContent="推定削減額(合計): "+cur+total.toLocaleString()+" / 月"; div.appendChild(b);
+    var b=ce("b"); b.textContent="推定削減額(合計): "+cur+total.toLocaleString()+" / 月 ("+cur+annual.toLocaleString()+" / 年)"; div.appendChild(b);
     var s=ce("span"); s.textContent="  — コスト見直しで圧縮可能("+n+"件、要裏取り)。"; div.appendChild(s);
     host.appendChild(div);
   }
@@ -779,6 +883,10 @@ _TEMPLATE = r"""<!DOCTYPE html>
     $("pillarSel").setAttribute("aria-label","Pillarで絞り込み"); $("statusSel").setAttribute("aria-label","ステータスで絞り込み");
     $("sortSel").setAttribute("aria-label","並び替え"); $("search").setAttribute("aria-label","検索"); $("expoOnly").setAttribute("aria-label","外部公開のみ表示");
   }
+  function refreshAccountOptions(){
+    var opts=$("accountSel").options;
+    for(var i=1;i<opts.length;i++) opts[i].textContent=maskText("acct "+opts[i].value);
+  }
 
   function bySeverity(a,b){ return (SEV_RANK[a.severity]-SEV_RANK[b.severity]) || String(a.id).localeCompare(String(b.id)); }
   function byStatus(a,b){ return (STATUS_RANK[entry(a.id).status]-STATUS_RANK[entry(b.id).status]) || bySeverity(a,b); }
@@ -794,7 +902,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     if(filter.q){
       var e=entry(f.id);
       var hay=[f.id,f.title,f.account,f.findingType,f.scope,f.evidence,f.current,f.expected,f.gap,f.risk,f.remediation,f.validation,
-        f.owner,f.source,f.estimatedSavings,f.domain,f.pillar,(f.tags||[]).join(" "),
+        f.owner,f.source,f.estimatedSavings,f.businessImpact,f.priorityReason,f.domain,f.pillar,(f.tags||[]).join(" "),
         (f.relatedTo||[]).join(" "),e.comment,e.reviewOwner]
         .filter(Boolean).join(" ").toLowerCase();
       if(hay.indexOf(filter.q)<0) return false;
@@ -805,7 +913,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- finding card -------------------------------------------------------
   var FIELDS = [["scope","Scope"],["evidence","Evidence"],["current","Current"],["expected","Expected"],
     ["gap","Gap"],["risk","Risk"],["remediation","Remediation"],["validation","Validation"],
-    ["owner","Owner"],["confidence","Confidence"],["estimatedSavings","削減見込み"],["source","Source"]];
+    ["businessImpact","事業影響"],["priorityReason","優先理由"],
+    ["owner","Owner"],["confidence","Confidence"],["estimatedSavings","削減見込み"],
+    ["estimatedMonthlySavings","月額削減見込み"],["source","Source"]];
 
   function card(f){
     var e=entry(f.id);
@@ -815,7 +925,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
     var head=ce("div","fhead");
     var badge=ce("span","badge sev-"+f.severity); badge.textContent=f.severity; head.appendChild(badge);
     var mid=ce("div"); mid.style.flex="1";
-    var tline=ce("div"); var ti=ce("span","ftitle"); setText(ti,f.title); var fid=ce("span","fid"); fid.textContent=" "+f.id;
+    var tline=ce("div"); var ti=ce("span","ftitle"); setText(ti,f.title); var fid=ce("span","fid"); setText(fid," "+f.id);
     tline.appendChild(ti); tline.appendChild(fid); mid.appendChild(tline);
     var tags=ce("div","tags");
     if(f.externalExposure===true){ var x=ce("span","tag exposure"); x.textContent="外部公開"; tags.appendChild(x); }
@@ -840,14 +950,17 @@ _TEMPLATE = r"""<!DOCTYPE html>
     }
     if(Array.isArray(f.relatedTo)&&f.relatedTo.length){
       var lk=ce("div","kv"); var lkk=ce("div","k"); lkk.textContent="関連 / 複合リスク (attack path)"; var lv=ce("div","v");
-      f.relatedTo.forEach(function(rid){ var id=String(rid); var a=ce("a","relchip"); a.href="#f-"+id; a.textContent=id;
-        a.addEventListener("click",function(ev){ if(ev.preventDefault) ev.preventDefault(); jumpTo(id); }); lv.appendChild(a); });
+      f.relatedTo.forEach(function(rid){ var id=String(rid); var a=ce(masking?"span":"a","relchip"); setText(a,id);
+        if(!masking){ a.href="#f-"+id;
+          a.addEventListener("click",function(ev){ if(ev.preventDefault) ev.preventDefault(); jumpTo(id); }); }
+        lv.appendChild(a); });
       lk.appendChild(lkk); lk.appendChild(lv); body.appendChild(lk);
     }
     var actions=ce("div","factions");
     var mdBtn=ce("button","mini"); mdBtn.type="button"; mdBtn.textContent="Markdownコピー";
     mdBtn.addEventListener("click",function(){ copyText(findingMarkdown(f)); });
     var lnBtn=ce("button","mini"); lnBtn.type="button"; lnBtn.textContent="リンクをコピー";
+    lnBtn.disabled=masking; if(masking) lnBtn.title="マスク中はfinding IDを含むリンクをコピーできません";
     lnBtn.addEventListener("click",function(){ copyText(location.href.split("#")[0]+"#f-"+f.id); });
     actions.appendChild(mdBtn); actions.appendChild(lnBtn); body.appendChild(actions);
     if(collapsed) body.hidden=true;
@@ -869,12 +982,13 @@ _TEMPLATE = r"""<!DOCTYPE html>
       renderTiles(); renderProgress(); if(filter.status) renderFindings(); });
     left.appendChild(sel);
     var ol=ce("label"); ol.textContent="Owner(上書き)"; ol.htmlFor="own-"+f.id; ol.style.marginTop="8px"; left.appendChild(ol);
-    var own=ce("input"); own.type="text"; own.id="own-"+f.id; own.value=e.reviewOwner||""; own.placeholder=f.owner||"";
+    var own=ce("input"); own.type="text"; own.id="own-"+f.id; own.value=maskText(e.reviewOwner||"");
+    own.placeholder=maskText(f.owner||""); own.readOnly=masking;
     own.addEventListener("input",function(){ e.reviewOwner=this.value; saveState(); });
     left.appendChild(own);
     var right=ce("div");
     var cl=ce("label"); cl.textContent="コメント / 対応メモ"; cl.htmlFor="cmt-"+f.id; right.appendChild(cl);
-    var ta=ce("textarea"); ta.id="cmt-"+f.id; ta.value=e.comment||"";
+    var ta=ce("textarea"); ta.id="cmt-"+f.id; ta.value=maskText(e.comment||""); ta.readOnly=masking;
     var dt2; ta.addEventListener("input",function(){ e.comment=this.value; clearTimeout(dt2); dt2=setTimeout(saveState,200); });
     right.appendChild(ta);
     review.appendChild(left); review.appendChild(right);
@@ -897,7 +1011,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
 
   // ---- toolbar actions ----------------------------------------------------
   function toast(msg){ var t=$("toast"); t.textContent=msg; t.classList.add("show"); setTimeout(function(){ t.classList.remove("show"); },1600); }
-  function fname(ext){ var r=DATA.report||{}; var base=(r.title||"alibaba-cloud-assessment").replace(/[^\w.-]+/g,"_"); return base+"_"+(r.generatedAt||"")+"."+ext; }
+  function fname(ext){ var r=DATA.report||{}; var base=String(maskText(r.title||"alibaba-cloud-assessment")).replace(/[^\w.-]+/g,"_");
+    return base+"_"+maskText(r.generatedAt||"")+"."+ext; }
   function download(text,mime,name){ var blob=new Blob([text],{type:mime}); var url=URL.createObjectURL(blob);
     var a=ce("a"); a.href=url; a.download=name; document.body.appendChild(a); a.click();
     setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); },0); }
@@ -911,13 +1026,14 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // CSV cell: quote, double internal quotes, and neutralize spreadsheet formula
   // injection (a leading =,+,-,@,TAB,CR is prefixed with ') — important because
   // finding text is attacker-influenced (e.g. a resource name).
-  function csvCell(v){ var s=maskText(v==null?"":String(v)); if(/^[=+\-@\t\r]/.test(s)) s="'"+s;
+  function csvCell(v){ var s=maskText(v==null?"":String(v)); if(/^\s*[=+\-@]/.test(s)) s="'"+s;
     return '"'+s.replace(/"/g,'""')+'"'; }
   function exportCsv(){
     var cols=[["id","ID"],["account","Account"],["findingType","FindingType"],["severity","Severity"],["pillar","Pillar"],["domain","Domain"],
       ["externalExposure","ExternalExposure"],["title","Title"],["scope","Scope"],["current","Current"],
       ["expected","Expected"],["gap","Gap"],["risk","Risk"],["remediation","Remediation"],
       ["validation","Validation"],["owner","Owner"],["confidence","Confidence"],
+      ["businessImpact","BusinessImpact"],["priorityReason","PriorityReason"],
       ["estimatedSavings","EstimatedSavings"],["estimatedMonthlySavings","EstMonthlySavings"]];
     var rows=[cols.map(function(c){return '"'+c[1]+'"';}).concat(['"Status"','"ReviewOwner"','"Comment"']).join(",")];
     findings.forEach(function(f){ var e=entry(f.id);
@@ -925,18 +1041,22 @@ _TEMPLATE = r"""<!DOCTYPE html>
       cells.push(csvCell(e.status),csvCell(e.reviewOwner),csvCell(e.comment)); rows.push(cells.join(",")); });
     download("﻿"+rows.join("\r\n"),"text/csv;charset=utf-8",fname("findings.csv"));
     toast("CSVを書き出しました ("+findings.length+"件)"); }
-  function findingMarkdown(f){ var e=entry(f.id), md="### ["+f.severity+"] "+f.id+" "+maskText(f.title||"")+"\n\n";
+  function findingMarkdown(f){ var e=entry(f.id), md="### ["+f.severity+"] "+maskText(f.id)+" "+maskText(f.title||"")+"\n\n";
     if(f.externalExposure===true) md+="> ⚠ 外部公開\n\n";
     [["account","Account"],["pillar","Pillar"],["domain","Domain"],["scope","Scope"],["current","Current"],["expected","Expected"],
      ["gap","Gap"],["risk","Risk"],["remediation","Remediation"],["validation","Validation"],["owner","Owner"],
-     ["confidence","Confidence"],["estimatedSavings","削減見込み"],["source","Source"]].forEach(function(p){
+     ["confidence","Confidence"],["businessImpact","事業影響"],["priorityReason","優先理由"],
+     ["estimatedSavings","削減見込み"],["estimatedMonthlySavings","月額削減見込み"],["source","Source"]].forEach(function(p){
        var v=f[p[0]]; if(v!=null&&v!=="") md+="- **"+p[1]+"**: "+maskText(String(v))+"\n"; });
     md+="- **Status**: "+e.status+"\n";
     if(e.reviewOwner) md+="- **ReviewOwner**: "+maskText(e.reviewOwner)+"\n";
     if(e.comment) md+="- **Comment**: "+maskText(e.comment)+"\n"; return md; }
 
+  function reviewStateForExport(){ var out=Object.create(null);
+    findings.forEach(function(f){ if(state[f.id]) out[f.id]=sanitizeEntry(state[f.id]); }); return out; }
   $("maskBtn").addEventListener("click",function(){ masking=!masking; this.textContent="公開用マスク: "+(masking?"ON":"OFF");
-    document.body.classList.toggle("maskon",masking); renderCoverage(); renderMeta(); renderExposure(); renderSummary(); renderFindings(); });
+    document.body.classList.toggle("maskon",masking); renderCoverage(); renderMeta(); renderExposure(); renderSummary();
+    refreshAccountOptions(); renderFindings(); });
   $("expandBtn").addEventListener("click",function(){ collapsed=!collapsed; renderFindings(); });
   $("printBtn").addEventListener("click",function(){ window.print(); });
   $("exportCsv").addEventListener("click",exportCsv);
@@ -947,20 +1067,24 @@ _TEMPLATE = r"""<!DOCTYPE html>
     filter.account=""; filter.status=""; filter.expo=false; filter.q=""; $("pillarSel").value=""; $("accountSel").value="";
     $("statusSel").value=""; $("expoOnly").checked=false; $("search").value=""; refreshSevChips(); renderFindings(); });
   $("exportJson").addEventListener("click",function(){
-    download(JSON.stringify({reportId:REPORT_ID,savedAt:new Date().toISOString(),state:state},null,2),
+    if(masking && !confirm("レビュー状態JSONには元のfinding IDと入力内容が含まれます。続行しますか？")) return;
+    download(JSON.stringify({reportId:REPORT_ID,savedAt:new Date().toISOString(),state:reviewStateForExport()},null,2),
       "application/json", fname("review.json")); toast("レビュー状態を書き出しました"); });
   $("importBtn").addEventListener("click",function(){ $("importFile").click(); });
   $("importFile").addEventListener("change",function(){ var f=this.files&&this.files[0]; if(!f) return;
+    if(f.size>5*1024*1024){ alert("読み込み失敗: JSONは5MiB以下にしてください"); this.value=""; return; }
     var rd=new FileReader(); rd.onload=function(){ try{ var obj=JSON.parse(rd.result); var inc=(obj&&obj.state)?obj.state:obj;
       if(!inc||typeof inc!=="object"||Array.isArray(inc)) throw new Error("形式が不正です");
-      var n=0; Object.keys(inc).forEach(function(k){ state[k]=sanitizeEntry(inc[k]); n++; });
+      if(obj&&obj.reportId&&obj.reportId!==REPORT_ID
+         && !confirm("別レポートIDのレビュー状態です。IDが一致するfindingだけ読み込みますか？")) return;
+      var n=0,skipped=0; Object.keys(inc).forEach(function(k){
+        if(FINDING_IDS[k]){ state[k]=sanitizeEntry(inc[k]); n++; } else skipped++; });
       saveState(); renderTiles(); renderProgress(); renderFindings(); toast("レビュー状態を読み込みました ("+n+"件)"); }
       catch(e){ alert("読み込み失敗: "+e); } }; rd.readAsText(f); this.value=""; });
   $("exportHtml").addEventListener("click",function(){
     if(masking && !confirm("「公開用マスク」は表示上のみです。元データを含むHTMLを書き出します。続行しますか？（真に秘匿するには render_report.py --mask で生成してください）")) return;
-    var safe=JSON.stringify(state).replace(/&/g,"\\u0026").replace(/</g,"\\u003c").replace(/>/g,"\\u003e");
+    var safe=JSON.stringify(reviewStateForExport()).replace(/&/g,"\\u0026").replace(/</g,"\\u003c").replace(/>/g,"\\u003e");
     var el=document.getElementById("initial-review-state");
-    if(!el){ el=document.createElement("script"); el.type="application/json"; el.id="initial-review-state"; document.body.appendChild(el); }
     el.textContent=safe;
     download("<!DOCTYPE html>\n"+document.documentElement.outerHTML,"text/html;charset=utf-8",fname("annotated.html"));
     toast("注釈付きHTMLを書き出しました"); });
@@ -968,7 +1092,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   // ---- init ---------------------------------------------------------------
   if(masking) document.body.classList.add("maskon");
   $("maskBtn").textContent="公開用マスク: "+(masking?"ON":"OFF");
-  renderCoverage(); renderCostBanner(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); renderRollup(); buildFilters(); renderFindings();
+  renderCoverage(); renderCostBanner(); renderMeta(); renderTiles(); renderPillarBar(); renderProgress(); renderExposure(); renderSummary(); renderRollup(); buildFilters(); refreshAccountOptions(); renderFindings();
   // Deep-link: open directly at a finding when the URL carries #f-<id>.
   if(location.hash){ var hel=document.getElementById(location.hash.slice(1)); if(hel&&hel.scrollIntoView) hel.scrollIntoView({block:"start"}); }
 })();

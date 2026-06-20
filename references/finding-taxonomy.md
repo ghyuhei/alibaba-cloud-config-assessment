@@ -15,6 +15,8 @@
 - Expected: あるべき状態とその根拠
 - Gap: CurrentとExpectedの差
 - Risk: セキュリティ/コスト/運用上の実害
+- BusinessImpact: 売上・コスト・監査・可用性・インシデント対応への影響
+- PriorityReason: 外部公開、横断影響、年換算削減額、監査期限など、なぜこの順番で直すべきか
 - Remediation: 具体的な変更経路(一般論ではなく、その環境で何をどこで変えるか)
 - Validation: 是正を証明するコマンド/確認方法
 - Owner: 想定owner(チーム/アカウント)
@@ -22,6 +24,7 @@
 - Source: Alibaba Cloud公式ドキュメント or 組織ポリシー(該当時)
 - ExternalExposure: true/false（外部公開ベクタなら true。レポート先頭の外部公開サマリに集約）
 - EstimatedSavings: 月額オーダーの削減見込み（costのみ）
+- EstimatedMonthlySavings: 月額削減見込みの数値（costのみ。レポートで月額・年換算を合算）
 - RelatedTo: 関連finding IDの配列（複合リスク/attack path。`attack-paths.md`。HTMLで相互リンク化）
 ```
 

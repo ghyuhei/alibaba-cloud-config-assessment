@@ -1,6 +1,6 @@
 # Source Map
 
-Last reviewed: 2026-06-17
+Last reviewed: 2026-06-20
 
 このSkillが前提にするAlibaba Cloud / Claude公式ドキュメント。Action名・パラメータ・最新仕様は、実行時に **API Explorer / OpenAPI Portal** で再確認すること(中国 `https://api.aliyun.com/`、国際 `https://api.alibabacloud.com/`)。partition(中国/国際)でドキュメント・可用性が異なる点に注意。
 
@@ -23,6 +23,9 @@ Last reviewed: 2026-06-17
 - RAM security best practices: https://www.alibabacloud.com/help/en/ram/use-cases/ensure-security-of-alibaba-cloud-resources
 - Identity & access control best practices: https://www.alibabacloud.com/help/en/ram/product-overview/best-practices-for-identity-and-access-control
 - Manage security settings of RAM users (MFA mandate): https://www.alibabacloud.com/help/en/ram/user-guide/manage-security-settings-of-ram-users
+- ListUsers API (Marker / IsTruncated): https://www.alibabacloud.com/help/en/ram/developer-reference/api-ram-2015-05-01-listusers
+- STS AssumeRole API (RoleArn / RoleSessionName): https://www.alibabacloud.com/help/en/ram/developer-reference/api-sts-2015-04-01-assumerole
+- CreateRole API (RAM role-name constraints): https://www.alibabacloud.com/help/en/ram/developer-reference/api-ram-2015-05-01-createrole
 
 ## Resource Directory / Control Policy（マルチアカウント統制）
 
@@ -32,7 +35,7 @@ Last reviewed: 2026-06-17
 - Enable Control Policy feature: https://www.alibabacloud.com/help/en/resource-management/user-guide/enable-the-control-policy-feature
 - Languages/syntax of access control policies: https://www.alibabacloud.com/help/en/resource-management/resource-directory/user-guide/languages-of-access-control-policies
 - GetResourceDirectory API: https://www.alibabacloud.com/help/en/resource-management/developer-reference/api-resourcemanager-2020-03-31-getresourcedirectory
-- ListAccounts API: https://www.alibabacloud.com/help/en/resource-management/api-listaccounts
+- ListAccounts API (member-only response / status values): https://www.alibabacloud.com/help/en/resource-management/resource-directory/developer-reference/api-resourcemanager-2020-03-31-listaccounts
 - ListControlPolicies API: https://www.alibabacloud.com/help/en/resource-management/api-listcontrolpolicies
 
 ## OSS（外部公開・暗号化）
@@ -55,6 +58,7 @@ Last reviewed: 2026-06-17
 ## データベース（公開・暗号化）
 
 - RDS data security best practices: https://www.alibabacloud.com/help/en/rds/apsaradb-rds-for-mysql/best-practices-for-data-security
+- RDS DescribeDBInstances API (MaxResults / NextToken): https://www.alibabacloud.com/help/en/rds/developer-reference/api-rds-2014-08-15-describedbinstances
 - RDS IP whitelist (MySQL): https://www.alibabacloud.com/help/en/rds/apsaradb-rds-for-mysql/configure-an-ip-address-whitelist-for-an-apsaradb-rds-for-mysql-instance
 - RDS public endpoint apply/release: https://www.alibabacloud.com/help/en/rds/apsaradb-rds-for-mysql/apply-for-or-release-a-public-endpoint-for-an-apsaradb-rds-for-mysql-instance
 - RDS data encryption overview (TDE/disk): https://www.alibabacloud.com/help/en/rds/support/data-encryption

@@ -125,6 +125,8 @@
       "expected": "未使用リソースは解放、またはタグ付けで保持理由を明記",
       "gap": "使用していないリソースに継続課金",
       "risk": "コストの無駄(可用性影響は低)",
+      "businessImpact": "月額コストを即時に圧縮でき、年換算で予算余力を作れる",
+      "priorityReason": "リスク低・削減効果が明確。BSS裏取り後、owner確認だけで進めやすい",
       "remediation": "owner確認の上、未使用EIPを解放、ディスクはスナップショット後に削除。固定IP依存(FW/DNS/ライセンス)に注意",
       "validation": "DescribeEipAddresses で InUse 以外が解消、Available ディスクが解消",
       "owner": "FinOps", "confidence": "Medium", "externalExposure": false,

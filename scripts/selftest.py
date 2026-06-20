@@ -330,6 +330,19 @@ def test_collector() -> None:
     all_steps = ce.GLOBAL_STEPS + ce.RD_MEMBER_STEPS + ce.REGIONAL_STEPS
     check("registry: all actions read-only", all(ce.is_read_only_action(s["action"]) for s in all_steps))
     check("registry: every step has label+product+action", all({"label", "product", "action"} <= set(s) for s in all_steps))
+    mfa_step = next(s for s in ce.ACCOUNT_GLOBAL_STEPS if s["action"] == "ListVirtualMFADevices")
+    check("registry: MFA devices use official IMS list contract",
+          mfa_step["product"] == "ims"
+          and mfa_step["params"] == {"MaxItems": 100}
+          and mfa_step["items"] == ("VirtualMFADevices", "VirtualMFADevice"))
+    ims_account_actions = {s["action"] for s in ce.ACCOUNT_GLOBAL_STEPS if s["product"] == "ims"}
+    check("registry: account/root MFA and security posture collected",
+          {"GetAccountMFAInfo", "GetSecurityPreference", "GetAccountSummary",
+           "GetAccountSecurityPracticeReport"} <= ims_account_actions)
+    ecs_step = next(s for s in ce.REGIONAL_STEPS
+                    if (s["product"], s["action"]) == ("ecs", "DescribeInstances"))
+    check("registry: ECS inventory uses current NextToken pagination",
+          ecs_step["params"] == {"MaxResults": 100})
 
     out = tempfile.mkdtemp(prefix="ali-args-")
     check_raises("args: invalid region rejected", SystemExit,
@@ -894,7 +907,28 @@ def test_multi_account() -> None:
     colC._write_cost_candidates()
     cc2 = json.loads((pathlib.Path(tmpC) / "cost-candidates.json").read_text(encoding="utf-8"))
     check("cost-candidates: member evidence included",
-          cc2["totals"] == {"idleEips": 3, "unattachedDisks": 3} and len(cc2["byScope"]) == 2)
+          cc2["totals"] == {"idleEips": 3, "unattachedDisks": 3, "stoppedBilledEcs": 0}
+          and len(cc2["byScope"]) == 2)
+
+    # Stopped-but-billed ECS (pure waste) is surfaced from already-collected data.
+    check("cost: PrePaid stopped is billed",
+          ce._is_stopped_billed_ecs({"Status": "Stopped", "InstanceChargeType": "PrePaid"}))
+    check("cost: PAYG KeepCharging stopped is billed",
+          ce._is_stopped_billed_ecs({"Status": "Stopped", "InstanceChargeType": "PostPaid", "StoppedMode": "KeepCharging"}))
+    check("cost: PAYG economical-mode stopped is NOT billed",
+          not ce._is_stopped_billed_ecs({"Status": "Stopped", "InstanceChargeType": "PostPaid", "StoppedMode": "StopCharging"}))
+    check("cost: running instance is not flagged",
+          not ce._is_stopped_billed_ecs({"Status": "Running", "InstanceChargeType": "PrePaid"}))
+    tmpE = tempfile.mkdtemp(prefix="ali-ecs-")
+    colE2 = ce.Collector(ce.parse_args(["--out", tmpE, "--regions", "cn-hangzhou"]))
+    colE2.save("raw/ecs/instances/cn-hangzhou.json", {"data": {"Instances": {"Instance": [
+        {"Status": "Stopped", "InstanceChargeType": "PrePaid"},
+        {"Status": "Stopped", "InstanceChargeType": "PostPaid", "StoppedMode": "KeepCharging"},
+        {"Status": "Stopped", "InstanceChargeType": "PostPaid", "StoppedMode": "StopCharging"},
+        {"Status": "Running", "InstanceChargeType": "PrePaid"}]}}})
+    colE2._write_cost_candidates()
+    ccE = json.loads((pathlib.Path(tmpE) / "cost-candidates.json").read_text(encoding="utf-8"))
+    check("cost-candidates: stopped-but-billed ECS counted (2 of 4)", ccE["totals"]["stoppedBilledEcs"] == 2)
 
     # ----- I) cross-account rollup (widespread misconfig view) -----
     tmpl = rr._TEMPLATE

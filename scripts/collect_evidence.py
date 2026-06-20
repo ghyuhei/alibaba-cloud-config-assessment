@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -183,6 +183,15 @@ ACCOUNT_GLOBAL_STEPS: list[dict[str, Any]] = [
     {"label": "ram/users", "product": "ram", "action": "ListUsers", "items": ("Users", "User")},
     {"label": "ram/groups", "product": "ram", "action": "ListGroups", "items": ("Groups", "Group")},
     {"label": "ram/password-policy", "product": "ram", "action": "GetPasswordPolicy"},
+    # IMS exposes account/root MFA, RAM-user MFA, security preferences, and
+    # security-practice metrics that cannot be inferred safely from ListUsers.
+    {"label": "ram/account-mfa-info", "product": "ims", "action": "GetAccountMFAInfo"},
+    {"label": "ram/security-preference", "product": "ims", "action": "GetSecurityPreference"},
+    {"label": "ram/account-summary", "product": "ims", "action": "GetAccountSummary"},
+    {"label": "ram/account-security-practice", "product": "ims",
+     "action": "GetAccountSecurityPracticeReport"},
+    {"label": "ram/virtual-mfa-devices", "product": "ims", "action": "ListVirtualMFADevices",
+     "params": {"MaxItems": 100}, "items": ("VirtualMFADevices", "VirtualMFADevice")},
     {"label": "ram/policies-system", "product": "ram", "action": "ListPolicies",
      "params": {"PolicyType": "System"}, "items": ("Policies", "Policy")},
     {"label": "ram/policies-custom", "product": "ram", "action": "ListPolicies",
@@ -220,7 +229,7 @@ RD_MEMBER_STEPS: list[dict[str, Any]] = [
 # coverage for any list that still hit --max-pages.
 REGIONAL_STEPS: list[dict[str, Any]] = [
     {"label": "ecs/instances", "product": "ecs", "action": "DescribeInstances",
-     "params": {"PageSize": 100}, "items": ("Instances", "Instance")},
+     "params": {"MaxResults": 100}, "items": ("Instances", "Instance")},
     {"label": "ecs/security-groups", "product": "ecs", "action": "DescribeSecurityGroups",
      "params": {"PageSize": 100}, "items": ("SecurityGroups", "SecurityGroup")},
     {"label": "ecs/disks", "product": "ecs", "action": "DescribeDisks",
@@ -1169,45 +1178,52 @@ class Collector:
 
         by_region: dict[str, dict[str, int]] = {}
         by_scope: list[dict[str, Any]] = []
-        idle_eips = unattached_disks = 0
+        idle_eips = unattached_disks = stopped_billed_ecs = 0
         for scope in scopes:
             scope_regions: dict[str, dict[str, int]] = {}
-            scope_eips = scope_disks = 0
+            scope_eips = scope_disks = scope_ecs = 0
             for region in self.args.regions:
                 raw_scope = str(scope["rawScope"])
                 eips = _as_list(_dig(self._load_raw_in_scope(raw_scope, f"vpc/eip-addresses/{region}"),
                                      "EipAddresses", "EipAddress"))
                 disks = _as_list(_dig(self._load_raw_in_scope(raw_scope, f"ecs/disks/{region}"),
                                       "Disks", "Disk"))
+                instances = _as_list(_dig(self._load_raw_in_scope(raw_scope, f"ecs/instances/{region}"),
+                                          "Instances", "Instance"))
                 r_eips = sum(1 for e in eips if isinstance(e, dict) and str(e.get("Status")) == "Available")
                 r_disks = sum(1 for d in disks if isinstance(d, dict) and str(d.get("Status")) == "Available")
-                if r_eips or r_disks:
-                    scope_regions[region] = {"idleEips": r_eips, "unattachedDisks": r_disks}
-                    agg = by_region.setdefault(region, {"idleEips": 0, "unattachedDisks": 0})
-                    agg["idleEips"] += r_eips
-                    agg["unattachedDisks"] += r_disks
+                r_ecs = sum(1 for i in instances if _is_stopped_billed_ecs(i))
+                if r_eips or r_disks or r_ecs:
+                    counts = {"idleEips": r_eips, "unattachedDisks": r_disks, "stoppedBilledEcs": r_ecs}
+                    scope_regions[region] = counts
+                    agg = by_region.setdefault(region, {"idleEips": 0, "unattachedDisks": 0, "stoppedBilledEcs": 0})
+                    for key, value in counts.items():
+                        agg[key] += value
                 scope_eips += r_eips
                 scope_disks += r_disks
-            if scope_eips or scope_disks:
+                scope_ecs += r_ecs
+            if scope_eips or scope_disks or scope_ecs:
                 by_scope.append({
                     "scope": scope["name"],
                     "accountId": scope.get("accountId"),
                     "displayName": scope.get("displayName"),
                     "rawPath": scope["rawPath"],
-                    "totals": {"idleEips": scope_eips, "unattachedDisks": scope_disks},
+                    "totals": {"idleEips": scope_eips, "unattachedDisks": scope_disks, "stoppedBilledEcs": scope_ecs},
                     "byRegion": scope_regions,
                 })
             idle_eips += scope_eips
             unattached_disks += scope_disks
-        if idle_eips or unattached_disks:
+            stopped_billed_ecs += scope_ecs
+        if idle_eips or unattached_disks or stopped_billed_ecs:
             self.save("cost-candidates.json", {
                 "scope": "resource-directory" if len(scopes) > 1 else "management/current account",
-                "totals": {"idleEips": idle_eips, "unattachedDisks": unattached_disks},
+                "totals": {"idleEips": idle_eips, "unattachedDisks": unattached_disks,
+                           "stoppedBilledEcs": stopped_billed_ecs},
                 "byRegion": by_region,
                 "byScope": by_scope,
                 "hint": "Create COST-* findings with estimatedMonthlySavings (number) and report.currency "
                         "so the report totals monthly and annualized savings. Verify amounts with BSS before asserting. "
-                        "Idle EIP / unattached disk は owner・用途・固定IP依存を確認してから削減提案する。",
+                        "Idle EIP / unattached disk / stopped-but-billed ECS は owner・用途・固定IP依存を確認してから削減提案する。",
             })
 
     # ----- finalize -------------------------------------------------------
@@ -1329,6 +1345,19 @@ def _as_list(value: Any) -> list[Any]:
     if isinstance(value, dict):
         return [value]
     return []
+
+
+def _is_stopped_billed_ecs(inst: Any) -> bool:
+    """Return whether a stopped ECS remains a cost-optimization candidate.
+
+    Subscription (PrePaid) capacity is paid regardless of stop, and PAYG standard
+    mode (StoppedMode=KeepCharging) continues billing. This is not proof that the
+    instance is unnecessary; ownership, DR, reservation, and restart requirements
+    must be validated before any remediation.
+    """
+    if not isinstance(inst, dict) or str(inst.get("Status")) != "Stopped":
+        return False
+    return str(inst.get("InstanceChargeType")) == "PrePaid" or str(inst.get("StoppedMode")) == "KeepCharging"
 
 
 def _to_int(value: Any) -> int | None:

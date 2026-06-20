@@ -91,6 +91,29 @@ organization-specific policy.
 - Fix: align runtime checks and JSON Schema; reject non-standard JSON
   `NaN`/`Infinity`; enforce finite non-negative savings and bounded IDs.
 
+### REL-003 - High - MFA evidence could truncate or rely on inference
+
+- Location: `scripts/collect_evidence.py` account-global IMS registry
+- Impact: a single unpaginated MFA-device response can omit users after the
+  first 100 entries. Inferring root MFA, root AccessKeys, or account-wide MFA
+  policy from RAM user lists can also produce false assurance.
+- Fix: collect official IMS account MFA, security preference, account summary,
+  and security-practice report APIs. Page `ListVirtualMFADevices` with
+  `MaxItems=100` and Marker/IsTruncated until complete.
+- Verification: registry self-tests enforce the IMS product, item path,
+  page-size parameter, and required account-level actions.
+
+### FIN-001 - Medium - Stopped ECS cost leakage was not surfaced
+
+- Location: `scripts/collect_evidence.py` cost-candidate aggregation
+- Impact: stopped subscription instances and PAYG instances in
+  `KeepCharging` mode can continue incurring spend without appearing in the
+  automated optimization candidate set.
+- Fix: aggregate `stoppedBilledEcs` by account and region, while explicitly
+  treating it as a review candidate rather than proof that deletion is safe.
+- Verification: tests distinguish PrePaid, PAYG KeepCharging, PAYG
+  StopCharging, and running instances.
+
 ### IAC-001 - High - Deployment defaults could expand blast radius
 
 - Location: `deploy/assessment-role.tf:19`, `deploy/assessment-role.tf:75`

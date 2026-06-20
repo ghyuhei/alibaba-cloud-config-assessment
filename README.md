@@ -24,7 +24,7 @@ git clone https://github.com/ghyuhei/alibaba-cloud-config-assessment.git \
 ## これは何をするか（価値）
 
 - **外部公開の総点検**: OSS public ACL / Block Public Access、安全组の `0.0.0.0/0`、internet向けLB、RDS/Redis等のpublic接続+全許可ホワイトリスト、ACK public API server、公開イメージ/スナップショットなどを横断で検出。
-- **アイデンティティ統制**: root AccessKey、RAMユーザーのAK衛生・MFA・パスワードポリシー、過剰権限、Resource Directory / Control Policy、委任管理。
+- **アイデンティティ統制**: IMSの直接証跡でroot MFA/root AccessKey、RAMユーザーのMFA被覆・AK衛生、Security Preference、パスワードポリシー、過剰権限、Resource Directory / Control Policy、委任管理を評価。
 - **監査・検知**: ActionTrail(マルチアカウントtrail)、Cloud Config(等保2.0/CIS、アカウントグループ集約)、Security Center CSPM(云平台配置检查)。
 - **暗号化**: KMS鍵ローテーション、ディスク/OSS/RDSの暗号化。
 - **コスト効率**: アイドルEIP/ディスク/SLB、停止課金、スナップショット、Savings Plan/RI、OSSストレージクラス、SLS保持、予算/タグ配賦。削減額は月額・年換算で経営報告に載せられる形にする。
@@ -254,7 +254,7 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 
 ## プロジェクト情報
 
-- **バージョン**: 1.4.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
+- **バージョン**: 1.5.0(変更履歴は [`CHANGELOG.md`](CHANGELOG.md))。スクリプトは `--version` 対応。
 - **ライセンス**: MIT([`LICENSE`](LICENSE))。
 - **セキュリティ姿勢・脆弱性報告**: [`SECURITY.md`](SECURITY.md)(読み取り専用・オフライン・XSS/CSV対策・マスク仕様)。
 - **貢献・設計上の不変条件**: [`CONTRIBUTING.md`](CONTRIBUTING.md)(標準ライブラリのみ/読み取り専用/オフラインHTML/マスクparity/スキーマ同期)。

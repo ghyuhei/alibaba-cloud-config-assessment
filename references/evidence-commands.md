@@ -36,14 +36,20 @@ aliyun ram ListPoliciesForUser --UserName <name> # 確認済
 aliyun ram ListPolicies --PolicyType System      # 確認済(System/Custom)
 aliyun ram GetPolicy --PolicyType Custom --PolicyName <name>   # 確認済
 aliyun ram GetPasswordPolicy                     # 確認済
-aliyun ram GetSecurityPreference                 # 要確認(ims の可能性)
-aliyun ram GetAccountSummary                     # 要確認(アカウント全体のRAM統計)
-# AKの最終使用日時 / MFAデバイス一覧 / root AK有無 → 要API Explorer確認(ims 系の可能性)
+aliyun ims GetAccountMFAInfo                     # 確認済: Alibaba Cloudアカウント/root MFA
+aliyun ims GetSecurityPreference                 # 確認済: MFA必須化・AK自己管理・ログオン制御
+aliyun ims GetAccountSummary                     # 確認済: RAMユーザー/MFAデバイス等の集計
+aliyun ims GetAccountSecurityPracticeReport      # 確認済: root AK・未使用/古いAK・MFA被覆・score
+aliyun ims ListVirtualMFADevices --MaxItems 100  # 確認済: Markerページング、binding先ユーザー
+# AK単位の最終使用日時は GetAccessKeyLastUsed。必要ならAPI Explorerで対象AKごとに確認する。
 ```
 
 読み解き:
 
 - **root(主账号)のAccessKey有無**は最重要。RAMのユーザー一覧には現れない(rootは別)。コンソールのセキュリティ設定/IMS APIで確認し、取得不能なら `EVIDENCE-RAM-*`。
+- `GetAccountSecurityPracticeReport` の `RootWithAccessKey`、`BindMfa`、
+  `SubUserBindMfa`、`SubUserWithUnusedAccessKey` を一次証跡として扱う。
+- MFA一覧は100件を超え得るため、`Marker` / `IsTruncated` を最後まで追う。コレクタは自動ページングする。
 - システムポリシー `AdministratorAccess` / `Aliyun*FullAccess` の付与先(ユーザー/グループ/ロール)を集計する。
 - AKの作成日・最終使用で「長期未ローテーション」「未使用」を判定する。
 
@@ -101,7 +107,7 @@ aliyun ecs DescribeSecurityGroups --RegionId <r>   # 以降は通常の読み取
 aliyun ecs DescribeSecurityGroups --RegionId <r>                              # 確認済
 aliyun ecs DescribeSecurityGroupAttribute --SecurityGroupId <sg-id> --RegionId <r>  # 確認済: Permissions(ルール)
 # 公網IP / EIP
-aliyun ecs DescribeInstances --RegionId <r>                                   # 確認済: PublicIpAddress等
+aliyun ecs DescribeInstances --RegionId <r> --MaxResults 100                  # 確認済: NextToken、StoppedMode等
 aliyun vpc DescribeEipAddresses --RegionId <r>                                # 確認済(EIPはVPC product)
 # ロードバランサ
 aliyun slb DescribeLoadBalancers --RegionId <r>                               # 確認済: AddressType(internet/intranet)
@@ -211,7 +217,7 @@ Alibaba CloudのRPCリスト系API(`Describe*`/`List*`)は既定の取得件数�
 
 ```bash
 # PageNumber 方式(ECS/VPC/SLB/RDS/Redis/KMS): TotalCount まで PageNumber を増やす
-aliyun ecs DescribeInstances --RegionId <r> --PageSize 100 --PageNumber 2
+aliyun ecs DescribeInstances --RegionId <r> --MaxResults 100 --NextToken <token>
 # NextToken 方式(ALB/NLB/Config/ResourceManager): 応答の NextToken を渡す
 aliyun alb ListLoadBalancers --RegionId <r> --MaxResults 100 --NextToken <token>
 aliyun rds DescribeDBInstances --RegionId <r> --MaxResults 100 --NextToken <token>

@@ -24,6 +24,11 @@ Last reviewed: 2026-06-20
 - Identity & access control best practices: https://www.alibabacloud.com/help/en/ram/product-overview/best-practices-for-identity-and-access-control
 - Manage security settings of RAM users (MFA mandate): https://www.alibabacloud.com/help/en/ram/user-guide/manage-security-settings-of-ram-users
 - ListUsers API (Marker / IsTruncated): https://www.alibabacloud.com/help/en/ram/developer-reference/api-ram-2015-05-01-listusers
+- GetAccountMFAInfo API: https://www.alibabacloud.com/help/en/ram/developer-reference/api-ims-2019-08-15-getaccountmfainfo
+- GetSecurityPreference API: https://www.alibabacloud.com/help/en/ram/developer-reference/api-ims-2019-08-15-getsecuritypreference
+- GetAccountSummary API: https://www.alibabacloud.com/help/en/ram/developer-reference/api-ims-2019-08-15-getaccountsummary
+- GetAccountSecurityPracticeReport API: https://www.alibabacloud.com/help/en/ram/developer-reference/api-ims-2019-08-15-getaccountsecuritypracticereport
+- ListVirtualMFADevices API (Marker / IsTruncated): https://www.alibabacloud.com/help/en/ram/developer-reference/api-ims-2019-08-15-listvirtualmfadevices
 - STS AssumeRole API (RoleArn / RoleSessionName): https://www.alibabacloud.com/help/en/ram/developer-reference/api-sts-2015-04-01-assumerole
 - CreateRole API (RAM role-name constraints): https://www.alibabacloud.com/help/en/ram/developer-reference/api-ram-2015-05-01-createrole
 
@@ -57,6 +62,8 @@ Last reviewed: 2026-06-20
 
 ## ネットワーク露出（ECS/SLB/EIP）
 
+- ECS DescribeInstances (MaxResults / NextToken / StoppedMode):
+  https://www.alibabacloud.com/help/en/ecs/developer-reference/api-ecs-2014-05-26-describeinstances
 - Security group rules: https://www.alibabacloud.com/help/en/ecs/user-guide/security-group-rules
 - Security groups for different use cases: https://www.alibabacloud.com/help/en/ecs/user-guide/security-groups-for-different-use-cases
 - CLB DescribeLoadBalancers API (AddressType): https://www.alibabacloud.com/help/en/slb/classic-load-balancer/developer-reference/api-slb-2014-05-15-describeloadbalancers

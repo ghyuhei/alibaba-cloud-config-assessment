@@ -32,9 +32,14 @@
 - 注意: 切替待機・DR用の可能性。
 
 ### COST-04: 停止課金中のECS(包年包月)
-- 検知: 停止中だが課金され続けるインスタンス(包年包月、または「節約停止」非対応構成)。
+- 検知: `Status=Stopped` かつsubscription(`InstanceChargeType=PrePaid`)、
+  またはPAYG標準停止(`StoppedMode=KeepCharging`)。PAYGの
+  `StoppedMode=StopCharging` は計算資源の課金停止状態なので同一扱いにしない。
 - インパクト: 使っていないのに前払い/継続課金。
-- 注意: 「停止=無料」ではない。按量付费でも一部要素(ディスク/EIP)は課金。
+- 検証: owner、定期起動、DR/待機系、予約・返金条件、再起動時の在庫要件、
+  BSSの実請求を確認する。
+- 注意: 「停止=無料」ではないが「停止=不要」でもない。按量付费の節約停止でも
+  ディスク/EIP等は課金され得るため、構成要素ごとに確認する。
 
 ---
 
@@ -115,6 +120,10 @@
 ## 報告のしかた
 
 - finding形式は `finding-taxonomy.md` に従い、`estimatedSavings`(表示用テキスト)に加え **`estimatedMonthlySavings`(数値・月額)** を入れる。レポートが全findingを合算し、先頭に **「推定削減額(合計): <currency>X/月 (<currency>Y/年)」** バナーを出す(`report.currency` が単位表示)。これが経営報告での「いくら削れるか」になる。
-- コレクタは収集済みデータから明らかなアイドル資源(`Available` のEIP/未アタッチディスク)を **`cost-candidates.json`** に自動集計する。`--rd-assess-members` 実行時は `raw/accounts/<uid>/` のメンバー証跡も `byScope` と `byRegion` に横断集計する。これを起点に `COST-*` finding を作り、`estimatedMonthlySavings` を付ける。
+- コレクタは収集済みデータからアイドル候補(`Available` のEIP/未アタッチディスク、
+  停止中でも課金対象のECS)を **`cost-candidates.json`** に自動集計する。
+  `--rd-assess-members` 実行時は `raw/accounts/<uid>/` のメンバー証跡も
+  `byScope` と `byRegion` に横断集計する。これを起点に `COST-*` finding を作り、
+  BSSで裏取りした `estimatedMonthlySavings` を付ける。
 - 「削減見込み」「裏取り方法(BSS)」「実行順序」「リスク(可用性/セキュリティ)」をセットで出す。金額は必ずBSSで裏取りしてから断定する。
 - セキュリティ・可用性を損なう削減(ログ保持短縮、冗長性削減)は、トレードオフを明示してからにする。

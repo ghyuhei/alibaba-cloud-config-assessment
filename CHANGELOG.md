@@ -3,6 +3,26 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.5.0] - 2026-06-20
+
+### Added - IMS identity evidence
+- `GetAccountMFAInfo`、`GetSecurityPreference`、`GetAccountSummary`、
+  `GetAccountSecurityPracticeReport` を管理/メンバーの各アカウントで収集する。
+- root MFA、root AccessKey、未使用/古いAccessKey、RAMユーザーMFA被覆、
+  MFAログオン強制、AK自己管理、ログオンネットワーク/セッションを推測ではなく
+  Alibaba Cloud公式IMS APIの直接証跡で評価できる。
+- `ListVirtualMFADevices` は `MaxItems=100` と `Marker` / `IsTruncated` を使って
+  全ページを統合し、100件超の大規模環境でもMFA欠落を「MFAなし」と誤判定しない。
+
+### Added - Cost evidence
+- 収集済みECSから、停止中でも課金対象となるsubscription(`PrePaid`)と
+  PAYG標準停止(`StoppedMode=KeepCharging`)を `stoppedBilledEcs` 候補として
+  `cost-candidates.json` のaccount/region別集計へ追加する。
+- 候補は削除可能性の断定ではない。owner、DR/待機系、予約・返金条件、再起動要件、
+  BSS請求額を確認してから `COST-*` finding と削減額を確定する。
+- ECS一覧を非推奨のPageNumber方式から公式推奨の
+  `MaxResults=100` / `NextToken` ページングへ変更した。
+
 ## [1.4.0] - 2026-06-20
 
 ### Added — メンバーアカウントのOSS被覆(業績直結のセキュリティ)

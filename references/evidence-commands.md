@@ -170,8 +170,9 @@ ossutil api get-bucket-lifecycle --bucket <bucket> --output-format json
 ## 5. 監査・検知・コンプライアンス
 
 ```bash
-# ActionTrail
-aliyun actiontrail DescribeTrails                          # 確認済: trail一覧/Status/HomeRegion/配信先
+# ActionTrail（操作監査ログ）
+aliyun actiontrail DescribeTrails --IncludeOrganizationTrail true   # 確認済(コレクタ収集): trail一覧/Status/EventRW/TrailRegion/配信先 + RDのマルチアカウントtrail
+aliyun actiontrail GetTrailStatus --Name <trail>                    # 確認済(コレクタが各trailで収集): IsLogging/LatestDeliveryTime/LatestDeliveryError(設定済でも実際に配信しているか)
 # Cloud Config (config-2020-09-07)
 aliyun config ListConfigRules                              # 確認済
 aliyun config GetConfigRule --ConfigRuleId <id>            # 要確認
@@ -185,7 +186,8 @@ aliyun config ListCompliancePacks                          # 要確認: コン�
 
 読み解き:
 
-- ActionTrailは `Status` が有効か、全regionとグローバルイベントを捕捉するか、RDではマルチアカウントtrailで中央集約されているかを見る。
+- ActionTrailは `Status` が有効か、全region(`TrailRegion=All`)とグローバルイベントを捕捉するか、書き込みイベント(`EventRW=Write/All`)を含むか、RDではマルチアカウントtrail(`IncludeOrganizationTrail`)で中央集約されているかを見る。
+- **設定だけでなく実配信を確認する**: `GetTrailStatus` の `IsLogging=false`・`LatestDeliveryError`・古い `LatestDeliveryTime` は、trailが存在しても監査ログが実際には溜まっていない(誤った安心感)状態。`Status=Enable` でも配信停止/失敗があり得る。
 - Cloud Configはアカウントグループ(`ListAggregators`)で多アカウント集約評価しているか、コンプライアンスパックの非準拠が運用されているかを見る。
 
 ## 6. コスト（読み取り専用, product `bssopenapi` / `cms`）

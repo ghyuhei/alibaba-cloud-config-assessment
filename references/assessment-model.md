@@ -172,14 +172,15 @@ Expected stateが確定できない場合は、findingではなく `Assumption` 
 確認すること:
 
 - trailが存在し**有効**か(`DescribeTrails` の `Status`)。全region(グローバルイベント含む)を捕捉しているか。
-- RD環境では**マルチアカウントtrail**で全メンバーのイベントを中央(セキュリティ/ログアカウントのSLS/OSS)に集約しているか。
+- **設定済みだけでなく実際に配信されているか**(`GetTrailStatus` の `IsLogging`、`LatestDeliveryTime`、`LatestDeliveryError`)。`Status=Enable` でも `IsLogging=false` や配信エラーなら監査ログは溜まっておらず、証跡欠落と同等。
+- RD環境では**マルチアカウントtrail**で全メンバーのイベントを中央(セキュリティ/ログアカウントのSLS/OSS)に集約しているか(`DescribeTrails --IncludeOrganizationTrail`)。
 - 配信先(SLS Logstore / OSS bucket)と、その**ログ自体の保護**(改変・削除防止、bucket policy、ライフサイクル、暗号化)。
 - グローバルイベントはtrailのホームregionへ、リージョンイベントは各regionへ配信される点を理解しているか。
 - 配信先OSS bucket自体がpublicになっていないか(外部公開と二重チェック)。
 
 問題例:
 
-- trail未設定/無効で、操作監査の証跡が欠落 → 高〜Critical。
+- trail未設定/無効、または `IsLogging=false`/配信失敗で、操作監査の証跡が欠落 → 高〜Critical。
 - メンバーアカウントのイベントが中央集約されておらず、管理アカウントのEvent Query画面でも見えない。
 - 配信先OSS bucketがpublic-read、または誰でも削除できる。
 

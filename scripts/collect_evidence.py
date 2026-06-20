@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -632,7 +632,10 @@ class Collector:
 
         # ActionTrail trails are account-wide; one regional call is enough.
         if self.args.regions:
-            self.run_aliyun("actiontrail/trails", "actiontrail", "DescribeTrails", region=self.args.regions[0])
+            self._collect_actiontrail(self.args.regions[0])
+            if self.args.dry_run and is_management:
+                self.commands.append({"note": "dynamic: GetTrailStatus per ActionTrail trail "
+                                              "(IsLogging / delivery health; organization trail included)"})
 
         # OSS: management uses the operator's ossutil configuration (capture the
         # aliyun caller first for drift detection). Member accounts use the same
@@ -910,6 +913,38 @@ class Collector:
                 # data-protection / compliance gap. Verified read-only API.
                 self.run_aliyun(f"rds/tde/{region}/{db_id}", "rds", "DescribeDBInstanceTDE",
                                 {"DBInstanceId": db_id}, region=region)
+
+    def _collect_actiontrail(self, region: str) -> None:
+        """Audit-logging completeness. DescribeTrails alone reports a trail's
+        CONFIGURATION (Status/EventRW/TrailRegion/delivery target); it does not
+        prove the trail is actually delivering events. GetTrailStatus adds the
+        runtime signal (IsLogging, latest delivery time/error), so a trail that
+        is configured but stopped or failing delivery is not read as healthy
+        audit coverage.
+
+        Resource-Directory aware: in the management/current scope we include the
+        organization (multi-account) trail so an RD-wide trail is not missed.
+        Member scopes skip organization-trail status because only the
+        management/delegated account can read it (querying it from a member
+        only produces permission noise)."""
+        include_org = self._cred_env is None
+        trails = self.run_aliyun("actiontrail/trails", "actiontrail", "DescribeTrails",
+                                 {"IncludeOrganizationTrail": str(include_org).lower()},
+                                 region=region)
+        if not isinstance(trails, dict):
+            return
+        for trail in _as_list(trails.get("TrailList")):
+            if not isinstance(trail, dict):
+                continue
+            name = trail.get("Name")
+            if not isinstance(name, str) or not name:
+                continue
+            is_org = bool(trail.get("IsOrganizationTrail"))
+            if is_org and not include_org:
+                continue
+            self.run_aliyun(f"actiontrail/status/{name}", "actiontrail", "GetTrailStatus",
+                            {"Name": name, "IsOrganizationTrail": str(is_org).lower()},
+                            region=region)
 
     def _capture_cli_meta(self) -> None:
         if self.args.dry_run or shutil.which("aliyun") is None:

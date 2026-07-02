@@ -1094,6 +1094,60 @@ class Triage:
                 externalExposure=False, tags=["cloud-config", "cspm", "detection"],
             )
 
+    def detect_kms(self, scope: str, account_label: str) -> None:
+        """KMS CMK posture from per-key DescribeKey metadata: keys scheduled for
+        deletion (data becomes unrecoverable) and symmetric CMKs with automatic
+        rotation disabled. Aggregated per scope."""
+        account = self._account(scope, account_label)
+        pending: list[str] = []
+        no_rotation: list[str] = []
+        for region in self.ev.regions:
+            for key_id in self.ev.list_ids(scope, f"kms/key/{region}"):
+                meta = _dig(self.ev.data(scope, f"kms/key/{region}/{key_id}"), "KeyMetadata")
+                if not isinstance(meta, dict):
+                    continue
+                state = str(meta.get("KeyState") or "").strip().lower()
+                if state == "pendingdeletion":
+                    pending.append(f"{key_id} ({region})")
+                    continue  # a key being deleted is the headline; rotation is moot
+                rotation = str(meta.get("AutomaticRotation") or "").strip().lower()
+                usage = str(meta.get("KeyUsage") or "").strip().upper()
+                origin = str(meta.get("Origin") or "").strip().upper()
+                # Rotation only applies to Aliyun_KMS-origin symmetric encrypt keys.
+                symmetric_managed = usage in ("", "ENCRYPT/DECRYPT") and origin != "EXTERNAL"
+                if rotation == "disabled" and symmetric_managed:
+                    no_rotation.append(f"{key_id} ({region})")
+        if pending:
+            self.fb.add(
+                "KMS", severity="Medium", pillar="security", domain="kms",
+                account=account, findingType="kms-key-pending-deletion",
+                title=f"削除予定(PendingDeletion)の KMS キー {len(pending)} 個",
+                scope=f"{account_label} / {', '.join(pending[:5])}{'…' if len(pending) > 5 else ''}",
+                evidence=f"raw/{scope + '/' if scope else ''}kms/key/<region>/<id>.json → KeyState=PendingDeletion",
+                current=f"{len(pending)} 個の CMK が削除待ち状態",
+                expected="使用中のキーは削除しない。不要なら暗号化データの移行後に削除",
+                gap="削除されるとそのキーで暗号化した全データが復号不能になる",
+                risk="意図しない/未移行の削除でデータ恒久喪失。誤操作・破壊工作の兆候の可能性",
+                remediation="対象キーの用途を確認し、使用中ならCancelKeyDeletionで撤回。移行計画を確認。",
+                validation="使用中CMKが Enabled、削除予定は移行完了済みのみ",
+                confidence="High", externalExposure=False, tags=["kms", "pending-deletion"],
+            )
+        if no_rotation:
+            self.fb.add(
+                "KMS", severity="Medium", pillar="security", domain="kms",
+                account=account, findingType="kms-rotation-disabled",
+                title=f"自動ローテーション無効の対称CMK {len(no_rotation)} 個",
+                scope=f"{account_label} / {', '.join(no_rotation[:5])}{'…' if len(no_rotation) > 5 else ''}",
+                evidence=f"raw/{scope + '/' if scope else ''}kms/key/<region>/<id>.json → AutomaticRotation=Disabled",
+                current=f"{len(no_rotation)} 個の対称CMKで自動ローテーションが無効",
+                expected="用途に応じ自動ローテーションを有効化(非破壊。旧版は復号用に保持)",
+                gap="鍵材料が長期固定される",
+                risk="鍵侵害時の影響期間が長期化。暗号運用のベストプラクティス不適合",
+                remediation="対象CMKに自動ローテーション(適切な間隔)を設定。外部/非対称キーは対象外。",
+                validation="DescribeKey の AutomaticRotation=Enabled",
+                confidence="High", externalExposure=False, tags=["kms", "rotation"],
+            )
+
     def detect_rd_governance(self) -> None:
         """Resource Directory governance (management scope): if RD is enabled but
         no delegated administrator exists, audit/security work runs from the
@@ -1436,6 +1490,7 @@ class Triage:
             self.detect_public_databases(scope, account_label)
             self.detect_rds_tde(scope, account_label)
             self.detect_unencrypted_disks(scope, account_label)
+            self.detect_kms(scope, account_label)
             self.detect_internet_lbs(scope, account_label)
             self.detect_public_images(scope, account_label)
             self.detect_public_ip_inventory(scope, account_label)

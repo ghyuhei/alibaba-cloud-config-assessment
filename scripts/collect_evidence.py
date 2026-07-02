@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a
@@ -629,6 +629,12 @@ class Collector:
                     elif is_management:
                         self.commands.append({"note": f"dynamic: DescribeSecurityIps per Redis in {region} "
                                                       "(0.0.0.0/0 public-Redis detection; bounded by --max-db-instances)"})
+                elif key == ("kms", "ListKeys"):
+                    if not self.args.dry_run:
+                        self._expand_kms_keys(region, data)
+                    elif is_management:
+                        self.commands.append({"note": f"dynamic: DescribeKey per CMK in {region} "
+                                                      "(rotation/KeyState detection; bounded by --max-kms-keys)"})
 
         # ActionTrail trails are account-wide; one regional call is enough.
         if self.args.regions:
@@ -910,6 +916,33 @@ class Collector:
                 # data-protection / compliance gap. Verified read-only API.
                 self.run_aliyun(f"rds/tde/{region}/{db_id}", "rds", "DescribeDBInstanceTDE",
                                 {"DBInstanceId": db_id}, region=region)
+
+    def _expand_kms_keys(self, region: str, keys: Any) -> None:
+        """Fetch each CMK's metadata (DescribeKey) — where AutomaticRotation and
+        KeyState (e.g. PendingDeletion) live. ListKeys alone only returns IDs, so
+        rotation/deletion posture is invisible without this per-key read."""
+        if not isinstance(keys, list):
+            keys = []
+        if len(keys) > self.args.max_kms_keys:
+            self.add_coverage_gap({
+                "label": "kms/key", "region": region, "reason": "kms-key-limit",
+                "detail": f"{len(keys)} CMKs in {region}; metadata fetched for first "
+                          f"{self.args.max_kms_keys} only (raise --max-kms-keys). "
+                          "A key with disabled rotation or PendingDeletion may be MISSED.",
+            })
+        for key in keys[: self.args.max_kms_keys]:
+            key_id = key.get("KeyId") if isinstance(key, dict) else None
+            if not key_id:
+                continue
+            if not is_safe_identifier(key_id):
+                self.errors.append({"label": "kms/key", "error": f"skipped unsafe KeyId: {key_id!r}"})
+                self.add_coverage_gap({
+                    "label": "kms/key", "region": region, "reason": "invalid-kms-key-id",
+                    "detail": f"ListKeys returned an unusable KeyId {key_id!r}; its metadata is unassessed.",
+                })
+                continue
+            self.run_aliyun(f"kms/key/{region}/{key_id}", "kms", "DescribeKey",
+                            {"KeyId": key_id}, region=region)
 
     def _capture_cli_meta(self) -> None:
         if self.args.dry_run or shutil.which("aliyun") is None:
@@ -1485,6 +1518,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-sg-attributes", type=int, default=100)
     p.add_argument("--max-db-instances", type=int, default=100,
                    help="Max RDS/Redis instances to fetch IP whitelists for (public-DB detection).")
+    p.add_argument("--max-kms-keys", type=int, default=200,
+                   help="Max KMS CMKs to fetch metadata for (rotation/KeyState detection).")
     p.add_argument("--max-oss-buckets", type=int, default=100)
     p.add_argument("--max-pages", type=int, default=20,
                    help="Max pages to follow per list call (completeness vs. cost).")
@@ -1517,6 +1552,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--max-cp-targets must be >= 1")
     if args.max_db_instances < 1:
         p.error("--max-db-instances must be >= 1")
+    if args.max_kms_keys < 1:
+        p.error("--max-kms-keys must be >= 1")
     for name in ("max_ram_users", "max_folders", "max_sg_attributes", "max_oss_buckets", "timeout"):
         if getattr(args, name) < 1:
             p.error(f"--{name.replace('_', '-')} must be >= 1")

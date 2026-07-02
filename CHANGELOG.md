@@ -3,6 +3,18 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.8.0] - 2026-07-03 — KMS 鍵ポスチャ(コレクタ + トリアージ)
+
+### Added
+- **コレクタ: CMKごとに `DescribeKey`(確認済・読み取り専用)を収集**。`ListKeys` は
+  KeyId しか返さないため、ローテーション/KeyState が見えなかった。`_expand_kms_keys` は
+  identifier ガード + `--max-kms-keys`(既定200)で境界化。dry-run 計画にも明示。
+- **トリアージ: KMS 検出**:
+  - 削除予定(`KeyState=PendingDeletion`)の CMK → KMS Medium(使用中なら暗号化データが
+    復号不能になる恒久喪失リスク)。
+  - 自動ローテーション無効の**対称・Aliyun_KMS由来** CMK → KMS Medium。EXTERNAL由来や
+    非対称キー(ローテーション非対象)は誤検知しない。scope 単位で集約。
+
 ## [Unreleased] - トリアージ強化ラウンド(改善→Push反復)
 
 ### Added

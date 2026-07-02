@@ -465,8 +465,22 @@ def test_collector() -> None:
     check("dry-run: no command marked ok", all(c.get("ok") in (None, False) for c in cmds))
     check("dry-run: every planned action is read-only",
           all(len(c["cmd"]) < 3 or c["cmd"][2].startswith(("Describe", "List", "Get", "Query", "Head")) for c in cmds))
+    notes = " ".join(str(c.get("note", "")) for c in manifest["commands"])
+    check("dry-run: per-CMK DescribeKey planned (KMS rotation/state)", "DescribeKey per CMK" in notes)
     errs = json.loads((pathlib.Path(tmp) / "errors.json").read_text())
     check("dry-run: no errors recorded", errs == [])
+    # KMS key-metadata expansion is read-only and identifier-guarded.
+    colk = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-kms-"),
+                                       "--regions", "cn-hangzhou"]))
+    seen_kms: list = []
+    colk.run_aliyun = lambda label, *a, **k: (seen_kms.append((label, a)), {})[1]  # type: ignore[method-assign]
+    colk._expand_kms_keys("cn-hangzhou", [{"KeyId": "k-1"}, {"KeyId": "-bad flag"}, {"KeyId": "k-2"}])
+    check("collector: DescribeKey issued only for safe KeyIds",
+          [lbl for lbl, _ in seen_kms] == ["kms/key/cn-hangzhou/k-1", "kms/key/cn-hangzhou/k-2"])
+    check("collector: unsafe KeyId -> coverage gap, not a call",
+          any(g.get("reason") == "invalid-kms-key-id" for g in colk.coverage_gaps))
+    check("collector: --max-kms-keys validated", isinstance(ce.parse_args(
+        ["--out", tempfile.mkdtemp(), "--max-kms-keys", "5"]).max_kms_keys, int))
 
 
 def test_report_dom() -> None:
@@ -1141,6 +1155,18 @@ def _triage_fixture(root: pathlib.Path) -> None:
     rpc("ecs/disks/ap-southeast-1", {"Disks": {"Disk": [
         {"DiskId": "d-1", "Encrypted": False}, {"DiskId": "d-2", "Encrypted": False},
         {"DiskId": "d-enc", "Encrypted": True}]}})
+    # KMS: one CMK pending deletion, one symmetric with rotation off, one clean
+    # (rotation on), one EXTERNAL-origin (rotation N/A -> must NOT be flagged).
+    rpc("kms/key/ap-southeast-1/k-del", {"KeyMetadata": {"KeyId": "k-del", "KeyState": "PendingDeletion"}})
+    rpc("kms/key/ap-southeast-1/k-norot", {"KeyMetadata": {
+        "KeyId": "k-norot", "KeyState": "Enabled", "AutomaticRotation": "Disabled",
+        "KeyUsage": "ENCRYPT/DECRYPT", "Origin": "Aliyun_KMS"}})
+    rpc("kms/key/ap-southeast-1/k-ok", {"KeyMetadata": {
+        "KeyId": "k-ok", "KeyState": "Enabled", "AutomaticRotation": "Enabled",
+        "KeyUsage": "ENCRYPT/DECRYPT", "Origin": "Aliyun_KMS"}})
+    rpc("kms/key/ap-southeast-1/k-ext", {"KeyMetadata": {
+        "KeyId": "k-ext", "KeyState": "Enabled", "AutomaticRotation": "Disabled",
+        "KeyUsage": "ENCRYPT/DECRYPT", "Origin": "EXTERNAL"}})
     # Resource Directory enabled but NO delegated administrator (Medium).
     rpc("resourcedirectory/get", {"ResourceDirectory": {
         "ResourceDirectoryId": "rd-abc", "MasterAccountId": "1234567890123456",
@@ -1304,6 +1330,12 @@ def test_triage() -> None:
                   for f in by_type["disk-unencrypted"]))
     check("triage: RD enabled + no delegated admin -> Medium",
           sev("no-delegated-admin") == ["Medium"])
+    check("triage: KMS key PendingDeletion -> Medium", sev("kms-key-pending-deletion") == ["Medium"])
+    check("triage: KMS symmetric rotation-off -> Medium (external/rotating excluded)",
+          sev("kms-rotation-disabled") == ["Medium"]
+          and any("1 個" in f["title"] and "k-norot" in f.get("scope", "")
+                  and "k-ext" not in f.get("scope", "") and "k-ok" not in f.get("scope", "")
+                  for f in by_type["kms-rotation-disabled"]))
     check("triage: Cloud Config read OK but zero rules -> Medium (mgmt only)",
           sev("cloud-config-no-rules") == ["Medium"])
     check("triage: multi-account with no Config aggregator -> Medium",

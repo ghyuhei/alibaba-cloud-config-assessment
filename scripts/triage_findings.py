@@ -1529,16 +1529,32 @@ class Triage:
         counts = {sev: sum(1 for f in findings if f["severity"] == sev)
                   for sev in ("Critical", "High", "Medium", "Low", "Info")}
         exposures = [f for f in findings if f.get("externalExposure")]
-        top = [f["title"] for f in findings if f["severity"] in ("Critical", "High")][:5]
+        # Prefer chained (toxic-combination) findings at the top of topRisks — the
+        # deepest path is what a reviewer should read first (attack-paths.md).
+        crit_high = [f for f in findings if f["severity"] in ("Critical", "High")]
+        chains = sorted((f for f in crit_high if f.get("relatedTo")),
+                        key=lambda f: (SEVERITY_ORDER[f["severity"]], -len(f["relatedTo"])))
+        top_order = chains + [f for f in crit_high if not f.get("relatedTo")]
+        top = [f["title"] for f in top_order][:5]
         immediate = [f.get("remediation", f["title"]).split("。")[0] + "。"
                      for f in findings if f["severity"] == "Critical"][:5]
+        # Widespread misconfig: a findingType present in >1 account (Wiz-style).
+        by_type_accounts: dict[str, set[str]] = {}
+        for f in findings:
+            if f.get("findingType") and f.get("account"):
+                by_type_accounts.setdefault(f["findingType"], set()).add(f["account"])
+        widespread = sorted(((t, len(a)) for t, a in by_type_accounts.items() if len(a) > 1),
+                            key=lambda x: -x[1])
+        chain_count = sum(1 for f in findings if f.get("relatedTo"))
 
         report = {
             "title": "Alibaba Cloud 設定評価レポート (自動トリアージ)",
             "generatedAt": dt.date.today().isoformat(),
             "assessmentType": "live",
             "evidenceLocation": str(self.ev.root),
-            "expectedStateBasis": "外部公開最優先 + Alibaba Cloud セキュリティベストプラクティス/CIS 相当",
+            "expectedStateBasis": ("外部公開最優先 + 等保2.0(MLPS)/CIS 相当(中国サイト)"
+                                   if self.partition == "china"
+                                   else "外部公開最優先 + Alibaba Cloud セキュリティベストプラクティス/CIS 相当"),
             "assessor": f"triage_findings.py v{__version__} (自動生成・要人手レビュー)",
         }
         if self.partition in ("china", "international"):
@@ -1549,14 +1565,28 @@ class Triage:
         assessed_id = self.ev.manifest.get("assessedAccountId")
         if assessed_id:
             report["target"] = str(assessed_id)
+        gap_count = len(_as_list(self.ev.manifest.get("coverageGaps")))
+        if gap_count:
+            report["constraints"] = (f"未取得/評価不能の範囲が {gap_count} 件(EVIDENCE-* 参照)。"
+                                     "この範囲は『問題なし』ではない。")
 
-        overview = (
+        overview_lines = [
             f"収集済み証跡を自動トリアージした結果、Critical {counts['Critical']}件 / "
             f"High {counts['High']}件 / Medium {counts['Medium']}件 を検出。"
-            f"うち外部公開ベクタは {len(exposures)} 件。\n"
-            "これは決定論的な自動抽出であり、到達性・意図・機微度は人手で確認して確定させること。"
-        )
-        summary = {"overview": overview, "topRisks": top, "immediateActions": immediate}
+            f"うち外部公開ベクタは {len(exposures)} 件。"
+        ]
+        if chain_count:
+            overview_lines.append(
+                f"複合リスク(attack path / toxic combination)として相互リンクされた finding は "
+                f"{chain_count} 件。単発severityより高く扱うべき連鎖を優先確認すること。")
+        if widespread:
+            t, n = widespread[0]
+            overview_lines.append(
+                f"同一の設定不備が複数アカウントに横断: 最大 {n} アカウント(type={t})。"
+                "レポートの findingType 集約で全体像を確認。")
+        overview_lines.append(
+            "これは決定論的な自動抽出であり、到達性・意図・機微度は人手で確認して確定させること。")
+        summary = {"overview": "\n".join(overview_lines), "topRisks": top, "immediateActions": immediate}
 
         document: dict[str, Any] = {
             "schemaVersion": "1.0",

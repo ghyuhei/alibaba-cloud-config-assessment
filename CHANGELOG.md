@@ -37,6 +37,10 @@
 - **AP-2 レビューリンク**: 同一アカウントに internet向けLB と 公開/開放DB が併存する場合、
   SSRF/内部到達で刺さり得る経路として相互リンク+`要確認` note を付与(severityは上げない。
   バックエンド対応は証跡にないため誇張しない)。`_link` ヘルパで attack-path リンクを共通化。
+- **エグゼクティブサマリの強化**: `topRisks` は**連鎖(toxic combination)している finding を
+  優先**して先頭へ(最も到達の深いリスクを先に読ませる)。overview に複合リスク件数と
+  「同一設定不備が最大Nアカウントに横断」を明示。`report.constraints` に coverageGaps 件数、
+  中国partitionでは `expectedStateBasis` を等保2.0(MLPS)基調に切替。
 
 ## [1.7.0] - 2026-07-03
 

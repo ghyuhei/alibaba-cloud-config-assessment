@@ -1392,8 +1392,15 @@ def test_triage() -> None:
           == sorted(f["id"] for f in findings if f["id"].startswith("EXPOSURE-")))
     normalized, warnings = rr.normalize(json.loads(json.dumps(doc)))
     check("triage: output passes render_report strict validation (0 warnings)", warnings == [])
-    check("triage: topRisks lead with Critical exposure",
-          doc["summary"]["topRisks"][0] == findings[0]["title"])
+    check("triage: topRisks lead with a chained (toxic-combination) finding",
+          any(f["title"] == doc["summary"]["topRisks"][0] and f.get("relatedTo")
+              for f in findings))
+    check("triage: overview surfaces the toxic-combination chain count",
+          "複合リスク" in doc["summary"]["overview"])
+    check("triage: report.constraints set from coverage gaps",
+          "EVIDENCE-*" in doc["report"].get("constraints", ""))
+    check("triage: china partition -> 等保2.0 expectedStateBasis",
+          "等保2.0" in tf.build_findings(root, partition="china")["report"]["expectedStateBasis"])
 
     # Regression: a MULTI-PAGE ECS inventory is written as an aggregate record
     # (aggregated=True, no `ok` field). Reachability correlation must still fire

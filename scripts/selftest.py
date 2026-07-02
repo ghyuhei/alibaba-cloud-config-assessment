@@ -28,6 +28,7 @@ import types
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect_evidence as ce  # noqa: E402
 import render_report as rr  # noqa: E402
+import triage_findings as tf  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -1062,6 +1063,298 @@ def test_robustness() -> None:
     check("expand_resource_directory: single-folder-as-dict handled", "fd-9" in colD._cp_targets or "r-1" in colD._cp_targets)
 
 
+def _triage_fixture(root: pathlib.Path) -> None:
+    """A synthetic evidence tree containing every dangerous pattern the triage
+    engine must catch, plus clean resources it must NOT flag."""
+    raw = root / "raw"
+
+    def rpc(label: str, data, scope: str = "") -> None:
+        parts = (scope + "/" + label if scope else label).split("/")
+        path = raw.joinpath(*parts[:-1], parts[-1] + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"label": label, "ok": True, "data": data}), encoding="utf-8")
+
+    def oss(label: str, stdout: str, scope: str = "") -> None:
+        parts = (scope + "/" + label if scope else label).split("/")
+        path = raw.joinpath(*parts[:-1], parts[-1] + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"label": label, "ok": True, "stdout": stdout}), encoding="utf-8")
+
+    rpc("identity/caller-identity", {"AccountId": "1234567890123456", "Arn": "acs:ram::1234567890123456:user/ro"})
+    # OSS: account BPA OFF; prod-assets public-read-write (Critical), internal
+    # private (clean), web-static private + anon-read policy (High), and
+    # bpa-guarded public-read-write bucket whose OWN bucket-BPA is ON (-> High,
+    # latent not live). Account-level BPA record present and disabled.
+    oss("oss/public-access-block", json.dumps({"PublicAccessBlockConfiguration": {"BlockPublicAccess": False}}))
+    oss("oss/stat/prod-assets", "Bucket: prod-assets\nACL: public-read-write\n")
+    oss("oss/stat/internal-data", "Bucket: internal-data\nACL: private\n")
+    oss("oss/stat/web-static", "Bucket: web-static\nACL: private\n")
+    oss("oss/policy/web-static", json.dumps({"Statement": [{
+        "Effect": "Allow", "Principal": ["*"], "Action": ["oss:GetObject"]}]}))
+    oss("oss/stat/bpa-guarded", "Bucket: bpa-guarded\nACL: public-read-write\n")
+    oss("oss/public-access-block/bpa-guarded",
+        json.dumps({"PublicAccessBlockConfiguration": {"BlockPublicAccess": True}}))
+    # Security groups × reachability:
+    #   sg-open22   SSH world-open, attached to a PUBLIC-IP instance -> Critical
+    #   sg-allports all ports open, attached to a private-only instance -> High
+    #   sg-db3306   MySQL open, attached to NOTHING (proven) -> Medium
+    #   sg-web      443 only -> Low regardless
+    #   sg-private  10.0.0.0/8 only -> must NOT be flagged
+    #   cn-hangzhou sg-nocheck: SSH open, NO instance inventory -> stays High (fail closed)
+    rpc("ecs/sg-attribute/ap-southeast-1/sg-open22", {"Permissions": {"Permission": [
+        {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+         "PortRange": "22/22", "SourceCidrIp": "0.0.0.0/0"}]}})
+    rpc("ecs/sg-attribute/ap-southeast-1/sg-allports", {"Permissions": {"Permission": [
+        {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "ALL",
+         "PortRange": "-1/-1", "SourceCidrIp": "0.0.0.0/0"}]}})
+    rpc("ecs/sg-attribute/ap-southeast-1/sg-db3306", {"Permissions": {"Permission": [
+        {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+         "PortRange": "3306/3306", "SourceCidrIp": "0.0.0.0/0"}]}})
+    rpc("ecs/sg-attribute/ap-southeast-1/sg-web", {"Permissions": {"Permission": [
+        {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+         "PortRange": "443/443", "SourceCidrIp": "0.0.0.0/0"}]}})
+    rpc("ecs/sg-attribute/ap-southeast-1/sg-private", {"Permissions": {"Permission": [
+        {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+         "PortRange": "22/22", "SourceCidrIp": "10.0.0.0/8"}]}})
+    rpc("ecs/sg-attribute/cn-hangzhou/sg-nocheck", {"Permissions": {"Permission": [
+        {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+         "PortRange": "22/22", "SourceCidrIp": "0.0.0.0/0"}]}})
+    rpc("ecs/instances/ap-southeast-1", {"Instances": {"Instance": [
+        {"InstanceId": "i-pub", "InstanceName": "bastion",
+         "PublicIpAddress": {"IpAddress": ["47.88.1.2"]},
+         "SecurityGroupIds": {"SecurityGroupId": ["sg-open22", "sg-web"]}},
+        {"InstanceId": "i-priv", "InstanceName": "worker",
+         "PublicIpAddress": {"IpAddress": []},
+         "SecurityGroupIds": {"SecurityGroupId": ["sg-allports"]}},
+    ]}})
+    # Custom images: one public (High), one private (clean).
+    rpc("ecs/images/ap-southeast-1", {"Images": {"Image": [
+        {"ImageId": "m-pub", "ImageName": "golden-app", "IsPublic": True},
+        {"ImageId": "m-priv", "ImageName": "internal", "IsPublic": False}]}})
+    # Databases: RDS open whitelist (Internet endpoint) + TDE disabled; RDS open
+    # whitelist but intranet-only endpoint (-> High); safe RDS (clean);
+    # Redis open + password-free (免密); Redis password-free but scoped whitelist.
+    rpc("rds/db-instances/ap-southeast-1", {"Items": {"DBInstance": [
+        {"DBInstanceId": "rm-prod1", "DBInstanceNetType": "Internet"},
+        {"DBInstanceId": "rm-intra", "DBInstanceNetType": "Intranet"},
+        {"DBInstanceId": "rm-safe", "DBInstanceNetType": "Intranet"}]}})
+    rpc("rds/ip-whitelist/ap-southeast-1/rm-prod1", {"Items": {"DBInstanceIPArray": [
+        {"DBInstanceIPArrayName": "default", "SecurityIPList": "0.0.0.0/0"}]}})
+    rpc("rds/tde/ap-southeast-1/rm-prod1", {"TDEStatus": "Disabled"})
+    rpc("rds/ip-whitelist/ap-southeast-1/rm-intra", {"Items": {"DBInstanceIPArray": [
+        {"DBInstanceIPArrayName": "default", "SecurityIPList": "0.0.0.0/0"}]}})
+    rpc("rds/ip-whitelist/ap-southeast-1/rm-safe", {"Items": {"DBInstanceIPArray": [
+        {"DBInstanceIPArrayName": "default", "SecurityIPList": "10.1.2.0/24"}]}})
+    rpc("redis/instances/ap-southeast-1", {"Instances": {"KVStoreInstance": [
+        {"InstanceId": "r-cache1", "VpcAuthMode": "Close"},
+        {"InstanceId": "r-cache2", "VpcAuthMode": "Close"}]}})
+    rpc("redis/security-ips/ap-southeast-1/r-cache1", {"SecurityIpGroups": {"SecurityIpGroup": [
+        {"SecurityIpList": "0.0.0.0/0"}]}})
+    rpc("redis/security-ips/ap-southeast-1/r-cache2", {"SecurityIpGroups": {"SecurityIpGroup": [
+        {"SecurityIpList": "10.0.0.0/8"}]}})
+    # Identity + audit + guardrails.
+    rpc("ram/account-security-practice", {"AccountSecurityPracticeInfo": {
+        "AccountSecurityPracticeUserInfo": {"RootWithAccessKey": 1, "BindMfa": False}}})
+    rpc("ram/account-mfa-info", {"IsMFAEnable": False})
+    # RAM users: alice = admin, no MFA, stale AK (AP-3); bob = admin WITH MFA
+    # (clean); carol = non-admin with stale AK (rotation only).
+    rpc("ram/users", {"Users": {"User": [
+        {"UserName": "alice"}, {"UserName": "bob"}, {"UserName": "carol"}]}})
+    rpc("ram/virtual-mfa-devices", {"VirtualMFADevices": {"VirtualMFADevice": [
+        {"User": {"UserName": "bob"}}]}})
+    rpc("ram/policies-for-user/alice", {"Policies": {"Policy": [
+        {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-user/bob", {"Policies": {"Policy": [
+        {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-user/carol", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunOSSReadOnlyAccess", "PolicyType": "System"}]}})
+    rpc("ram/access-keys/alice", {"AccessKeys": {"AccessKey": [
+        {"AccessKeyId": "LTAI-a", "Status": "Active", "CreateDate": "2020-01-01T00:00:00Z"}]}})
+    rpc("ram/access-keys/bob", {"AccessKeys": {"AccessKey": []}})
+    rpc("ram/access-keys/carol", {"AccessKeys": {"AccessKey": [
+        {"AccessKeyId": "LTAI-c", "Status": "Active", "CreateDate": "2021-06-15T00:00:00Z"}]}})
+    rpc("ram/password-policy", {"PasswordPolicy": {"MinimumPasswordLength": 6}})
+    rpc("ram/security-preference", {"SecurityPreference": {
+        "LoginProfilePreference": {"EnforceMFAForLogin": False}}})
+    rpc("actiontrail/trails/ap-southeast-1", {"TrailList": []})
+    rpc("resourcedirectory/control-policy-enablement", {"EnablementStatus": "Disabled"})
+    # A member account with its own public bucket (multi-account attribution).
+    oss("oss/stat/member-open", "Bucket: member-open\nACL: public-read\n", scope="accounts/2233445566778899")
+
+    (root / "manifest.json").write_text(json.dumps({
+        "partition": "international", "regions": ["ap-southeast-1", "cn-hangzhou"],
+        "assessedAccountId": "1234567890123456", "multiAccount": True,
+        "advisories": ["caller principal appears to be ROOT (主账号). Use a read-only RAM user/role."],
+        "coverageGaps": [
+            {"label": "ecs/sg-attribute", "region": "ap-southeast-1", "reason": "sg-attr-limit",
+             "detail": "120 SGs; first 100 expanded", "scope": "(management)"},
+            {"label": "(management)/permissions", "reason": "permission-denied",
+             "deniedReads": 3, "detail": "3 reads denied", "scope": "(management)"},
+        ],
+    }), encoding="utf-8")
+    (root / "accounts-index.json").write_text(json.dumps({
+        "assessedAccountId": "1234567890123456",
+        "members": [{"accountId": "2233445566778899", "result": "assessed"},
+                    {"accountId": "9988776655443322", "result": "assume-failed"}],
+        "reportCoverageHint": {"accountsTotal": 3, "accountsAssessed": 2,
+                               "unassessedAccounts": ["9988776655443322"]},
+    }), encoding="utf-8")
+    (root / "cost-candidates.json").write_text(json.dumps({
+        "totals": {"idleEips": 4, "unattachedDisks": 2, "stoppedBilledEcs": 1},
+        "byScope": [{"scope": "management/current account"}],
+    }), encoding="utf-8")
+
+
+def test_triage() -> None:
+    root = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-"))
+    _triage_fixture(root)
+    doc = tf.build_findings(root)
+    findings = doc["findings"]
+    by_type = {}
+    for f in findings:
+        by_type.setdefault(f.get("findingType"), []).append(f)
+
+    def sev(finding_type):
+        return [f["severity"] for f in by_type.get(finding_type, [])]
+
+    def sg_sev(sg_name):
+        return [f["severity"] for f in by_type.get("sg-open-ingress", []) if sg_name in f["title"]]
+
+    # The genuinely-dangerous patterns must be found, at the right severity.
+    check("triage: OSS public-read-write (BPA off) -> Critical",
+          any("prod-assets" in f["title"] and f["severity"] == "Critical"
+              for f in by_type.get("oss-public-write", [])))
+    check("triage: OSS public-read-write but bucket-BPA on -> High (latent, not live)",
+          any("bpa-guarded" in f["title"] and f["severity"] == "High"
+              for f in by_type.get("oss-public-write", [])))
+    check("triage: anonymous bucket-policy read -> High", sev("oss-anonymous-policy-read") == ["High"])
+    # Reachability correlation (attack-paths.md AP-1):
+    check("triage: SG SSH open + public-IP instance -> escalated Critical",
+          sg_sev("sg-open22") == ["Critical"])
+    check("triage: SG all-ports on private-only instance -> High (not blanket Critical)",
+          sg_sev("sg-allports") == ["High"])
+    check("triage: SG DB port proven-unattached -> Medium (de-noised)",
+          sg_sev("sg-db3306") == ["Medium"])
+    check("triage: SG web-only 0.0.0.0/0 -> Low even on public instance",
+          sg_sev("sg-web") == ["Low"])
+    check("triage: SG without instance inventory -> stays High (fail closed)",
+          sg_sev("sg-nocheck") == ["High"])
+    check("triage: unknown-inventory SG carries Medium confidence",
+          all(f.get("confidence") == "Medium"
+              for f in by_type["sg-open-ingress"] if "sg-nocheck" in f["title"]))
+    # Databases: endpoint-aware severity + 免密 correlation.
+    check("triage: RDS 0.0.0.0/0 + Internet endpoint -> Critical/High-conf",
+          any("rm-prod1" in f["title"] and f["severity"] == "Critical" and f["confidence"] == "High"
+              for f in by_type.get("db-whitelist-open", [])))
+    check("triage: RDS 0.0.0.0/0 but intranet-only endpoint -> High",
+          any("rm-intra" in f["title"] and f["severity"] == "High"
+              for f in by_type.get("db-whitelist-open", [])))
+    check("triage: Redis 0.0.0.0/0 + 免密 -> Critical, no-auth tagged",
+          any("r-cache1" in f["title"] and f["severity"] == "Critical" and "no-auth" in f.get("tags", [])
+              for f in by_type.get("db-whitelist-open", [])))
+    check("triage: Redis 免密 with scoped whitelist -> Medium standalone",
+          any("r-cache2" in f["title"] and f["severity"] == "Medium"
+              for f in by_type.get("redis-password-free", [])))
+    check("triage: root AccessKey -> Critical", sev("root-access-key") == ["Critical"])
+    check("triage: root MFA disabled -> High", sev("root-mfa-disabled") == ["High"])
+    # RAM user hygiene (AP-3).
+    check("triage: admin w/o MFA -> High, MFA'd admin not counted",
+          sev("admin-user-no-mfa") == ["High"]
+          and any("alice" in f.get("scope", "") and "bob" not in f.get("scope", "")
+                  for f in by_type["admin-user-no-mfa"]))
+    check("triage: stale active AKs aggregated (alice+carol)",
+          sev("stale-access-keys") == ["Medium"]
+          and any("2 ユーザー" in f["title"] for f in by_type["stale-access-keys"]))
+    check("triage: AP-3 admin-no-MFA <-> stale-AK cross-linked",
+          by_type["admin-user-no-mfa"][0]["id"] in by_type["stale-access-keys"][0].get("relatedTo", []))
+    check("triage: weak password policy -> Medium", sev("weak-password-policy") == ["Medium"])
+    check("triage: console MFA not enforced -> Medium", sev("console-mfa-not-enforced") == ["Medium"])
+    check("triage: public custom image -> High, private image clean",
+          sev("custom-image-public") == ["High"]
+          and not any("m-priv" in f["title"] for f in by_type["custom-image-public"]))
+    check("triage: run-as-root advisory -> Medium finding",
+          sev("assessment-run-as-root") == ["Medium"])
+    check("triage: public-IP inventory Info present",
+          sev("public-ip-inventory") == ["Info"])
+    check("triage: no ActionTrail -> High", sev("actiontrail-missing") == ["High"])
+    check("triage: Control Policy disabled -> High",
+          any(f["id"].startswith("CP-") and f["severity"] == "High" for f in findings))
+    check("triage: RDS TDE disabled -> Medium", sev("rds-tde-disabled") == ["Medium"])
+    check("triage: member public-read bucket attributed to member account",
+          any(f.get("findingType") == "oss-public-read"
+              and f.get("account") == "2233445566778899" for f in findings))
+
+    # Clean resources must NOT be flagged (no false positives).
+    all_text = json.dumps(findings, ensure_ascii=False)
+    check("triage: internal-only SG not flagged", "sg-private" not in all_text)
+    check("triage: scoped RDS whitelist not flagged",
+          not any("rm-safe" in f["title"] for f in findings))
+    check("triage: private bucket not flagged as exposure",
+          not any("internal-data" in f["title"] for f in findings))
+
+    # Coverage gaps become EVIDENCE-* findings — never silently 'clean'.
+    check("triage: sg-attr-limit gap -> High EVIDENCE",
+          any(f.get("findingType") == "coverage-sg-attr-limit" and f["severity"] == "High"
+              for f in findings))
+    check("triage: permission-denied gap -> High EVIDENCE",
+          any(f.get("findingType") == "coverage-permission-denied" and f["severity"] == "High"
+              for f in findings))
+
+    # Attack-path (AP-5): public OSS <-> missing audit trail cross-linked.
+    oss_crit = by_type["oss-public-write"][0]
+    audit = by_type["actiontrail-missing"][0]
+    check("triage: AP-5 chain linked (exposure -> audit)", audit["id"] in oss_crit.get("relatedTo", []))
+    check("triage: AP-5 chain linked (audit -> exposure)", oss_crit["id"] in audit.get("relatedTo", []))
+
+    # Report contract: coverage banner data + severity-ordered ids + strict-valid.
+    check("triage: coverage block from accounts-index",
+          doc.get("coverage", {}).get("unassessedAccounts") == ["9988776655443322"])
+    check("triage: worst finding first",
+          findings[0]["severity"] == "Critical" and findings[0].get("externalExposure") is True)
+    ids = [f["id"] for f in findings]
+    check("triage: ids unique", len(ids) == len(set(ids)))
+    check("triage: EXPOSURE ids numbered in severity order",
+          [f["id"] for f in findings if f["id"].startswith("EXPOSURE-")]
+          == sorted(f["id"] for f in findings if f["id"].startswith("EXPOSURE-")))
+    normalized, warnings = rr.normalize(json.loads(json.dumps(doc)))
+    check("triage: output passes render_report strict validation (0 warnings)", warnings == [])
+    check("triage: topRisks lead with Critical exposure",
+          doc["summary"]["topRisks"][0] == findings[0]["title"])
+
+    # An empty evidence dir must not fabricate findings or crash.
+    empty = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-empty-"))
+    (empty / "manifest.json").write_text(json.dumps({"regions": []}), encoding="utf-8")
+    doc_empty = tf.build_findings(empty)
+    check("triage: empty evidence -> no fabricated findings", doc_empty["findings"] == [])
+
+    # Port-range parsing corner cases.
+    check("triage: -1/-1 and 1/65535 mean all ports",
+          tf._parse_port_range("-1/-1", "ALL") == "all" and tf._parse_port_range("1/65535", "TCP") == "all")
+    check("triage: 22/22 parses numeric", tf._parse_port_range("22/22", "TCP") == (22, 22))
+    check("triage: open cidr matcher exact",
+          tf._cidr_is_open("0.0.0.0/0") and tf._cidr_is_open("::/0")
+          and not tf._cidr_is_open("10.0.0.0/8") and not tf._cidr_is_open("100.0.0.0/1"))
+    check("triage: AK age parser (stale vs bad data)",
+          tf._age_days("2020-01-01T00:00:00Z") > 365 and tf._age_days("garbage") == 0
+          and tf._age_days("2020-13-40") == 0)
+
+    # CLI --fail-on gate (CI usage): exit 2 when a Critical/High exists, and the
+    # written findings.json renders through the real renderer under --strict.
+    cli_dir = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-cli-"))
+    out_json, html_out = cli_dir / "f.json", cli_dir / "r.html"
+    with contextlib.redirect_stderr(io.StringIO()):
+        rc_crit = tf.main([str(root), "-o", str(out_json), "--fail-on", "critical"])
+        rc_html = rr.main([str(out_json), "--strict", "-o", str(html_out)])
+    check("triage: --fail-on critical exits 2 when Critical present", rc_crit == 2)
+    check("triage: written findings.json renders via render_report --strict",
+          rc_html == 0 and html_out.exists())
+    empty2 = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-empty2-"))
+    (empty2 / "manifest.json").write_text(json.dumps({"regions": []}), encoding="utf-8")
+    with contextlib.redirect_stderr(io.StringIO()):
+        rc_clean = tf.main([str(empty2), "-o", str(cli_dir / "empty.json"), "--fail-on", "high"])
+    check("triage: --fail-on high exits 0 when nothing found", rc_clean == 0)
+
+
 def main() -> int:
     print("== render_report ==")
     test_render()
@@ -1079,6 +1372,8 @@ def main() -> int:
     test_pagination()
     print("== robustness (malformed responses) ==")
     test_robustness()
+    print("== triage (evidence -> findings) ==")
+    test_triage()
     print("== collect_evidence ==")
     test_collector()
     print()

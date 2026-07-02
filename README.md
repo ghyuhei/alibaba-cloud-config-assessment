@@ -30,7 +30,9 @@ git clone https://github.com/ghyuhei/alibaba-cloud-config-assessment.git \
 - **コスト効率**: アイドルEIP/ディスク/SLB、停止課金、スナップショット、Savings Plan/RI、OSSストレージクラス、SLS保持、予算/タグ配賦。削減額は月額・年換算で経営報告に載せられる形にする。
 - **成果物**: 各findingを `Current/Expected/Gap/Risk/BusinessImpact/PriorityReason/Remediation/Validation` で出し、**追跡可能なHTMLレポート**(ステータス・コメント・owner、JSON書き出し/読込、公開用マスク、印刷/PDF)を生成。
 
-「決定論的な1コマンドツール」ではなく、Claudeが証跡を解釈して判断する**Skill**。証跡収集とHTML生成だけを補助スクリプトが担う。
+構成は「決定論 + 解釈」の2段構え。**危険が明白なパターン**(公開OSS、`0.0.0.0/0`、公開DB、root AccessKey、admin×MFAなし、公開イメージ、監査欠落、証跡未取得)は `triage_findings.py` が**決定論的に必ず検出**し、到達性・意図・機微度など判断が要る部分をClaudeが証跡から評価して補完する。見落としやすい重大リスクが人/LLMの読み方に依存しない。
+
+トリアージは単なるルール一致ではなく**到達可能性でseverityを補正する**: 安全组 `0.0.0.0/0` はアタッチ先の公網IP保有で昇格/降格し、DBの `0.0.0.0/0` ホワイトリストはエンドポイント種別(Internet/Intranet)とRedis免密で重み付けする。到達性の証跡が無い場合は**降格せず保守側(fail closed)**に倒す。CIでは `--fail-on critical|high` で終了コードゲートにできる。
 
 ---
 
@@ -44,8 +46,9 @@ Claudeは `alibaba-cloud-config-assessment` Skillを使い、次の流れで進�
 
 1. **分類と境界確認**: Artifact review か Live assessment か、partition(中国/国際)、scope(単一/Resource Directory)、対象region。
 2. **証跡収集(読み取り専用)**: 承認後、`scripts/collect_evidence.py` または `references/evidence-commands.md` のコマンドで収集。
-3. **差分評価**: `references/` の評価軸で `Current/Expected/Gap/Risk/Remediation/Validation` を作成。
-4. **HTML出力**: `findings.json` を生成し、`scripts/render_report.py` で対話型HTMLにする。
+3. **自動トリアージ**: `scripts/triage_findings.py` が収集済み証跡から**本当に危険なパターンを決定論的に一発抽出**する(公開OSS、`0.0.0.0/0`、公開DB、root AccessKey、監査欠落など。完全オフライン)。
+4. **差分評価**: トリアージ結果を起点に、`references/` の評価軸で `Current/Expected/Gap/Risk/Remediation/Validation` を確定・補完。
+5. **HTML出力**: `findings.json` を `scripts/render_report.py` で対話型HTMLにする。
 
 ### 補助スクリプトを手動で動かす場合
 
@@ -64,7 +67,11 @@ python3 "$SKILL/scripts/collect_evidence.py" \
   --regions ap-southeast-1,cn-hangzhou \
   --include-rd-members --include-ram-user-detail --out ./alicloud-evidence
 
-# 3) findings.json から HTML レポートを生成
+# 3) 収集済み証跡から危険パターンを自動トリアージ（完全オフライン。ネットワーク不要）
+#    公開OSS / 0.0.0.0/0 / 公開DB / root AK / 監査欠落 / coverage gap を findings.json に一発抽出
+python3 "$SKILL/scripts/triage_findings.py" ./alicloud-evidence -o findings.json
+
+# 4) findings.json から HTML レポートを生成
 python3 "$SKILL/scripts/render_report.py" findings.json -o alicloud-assessment-$(date +%Y%m%d).html
 
 # 公開・外部提出用に機微情報をマスクして生成
@@ -200,6 +207,7 @@ alibaba-cloud-config-assessment/
 │   └── source-map.md            # 公式ドキュメントのアンカー
 ├── scripts/
 │   ├── collect_evidence.py      # 読み取り専用証跡コレクタ(--dry-run/マルチアカウント対応)
+│   ├── triage_findings.py       # 証跡→危険パターン自動トリアージ(オフライン。findings.jsonを出力)
 │   ├── render_report.py         # findings.json → 対話型HTML(標準ライブラリのみ)
 │   └── selftest.py              # オフライン自己テスト
 ├── deploy/                      # クロスアカウント読み取りロール(Terraform/JSON + 手順)
@@ -216,6 +224,7 @@ alibaba-cloud-config-assessment/
 
 - **読み取り専用**: コレクタは `Describe/List/Get/Query/Head` 以外のActionを拒否する(レジストリを起動時に検証)。ossutilは読み取りサブコマンドのみ。設定変更・削除は行わない。
 - **決定論的なCLI出力**: `aliyun` 呼び出しは `--output json` を強制する。空stdout・非JSON・一般APIエラー・timeout・CLI欠落は `coverageGaps` に記録し、評価不能として扱う(失敗や空応答を「問題なし」と誤読しない)。Enterprise/CIでは `--fail-on-coverage-gap` を付けると証跡保存後に終了コード2となる。
+- **オフライントリアージ**: `triage_findings.py` は証跡ディレクトリのファイルしか読まない。ネットワーク・クラウドAPIには一切アクセスせず、出力は `render_report.py --strict` を警告ゼロで通る契約(selftestで担保)。
 - **オフラインHTML**: レポートは外部リソースを一切読み込まない。`<meta>` の Content-Security-Policy でネットワーク送信を抑止し、実行スクリプトは生成時のSHA-256 hashだけを許可する。
 - **XSS安全**: finding文字列はJSONとして `<script type=application/json>` に埋め込み(`<`,`>`,`&` をエスケープ)、描画は `textContent` のみ。`innerHTML` は使わない。
 - **資格情報**: コレクタはCLIプロファイル経由で認証し、AccessKeyをコマンドラインに渡さず、ログにも出さない。

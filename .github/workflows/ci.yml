@@ -70,6 +70,11 @@ jobs:
           assert m['multiAccount'] is True
           print(f"dry-run read-only OK: {m['commandCount']} commands; multiAccount={m['multiAccount']}")
           PY
+      - name: Triage smoke (offline evidence -> findings -> strict HTML)
+        run: |
+          python3 scripts/triage_findings.py /tmp/ev -o /tmp/triage-findings.json
+          python3 scripts/render_report.py /tmp/triage-findings.json --strict -o /tmp/triage-report.html
+          test -s /tmp/triage-report.html
 
   terraform:
     runs-on: ubuntu-latest

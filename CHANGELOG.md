@@ -3,6 +3,61 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.7.0] - 2026-07-03
+
+### Added - 決定論的トリアージエンジン `scripts/triage_findings.py`
+- 収集済み証跡(`raw/` + `manifest.json`)から「本当に危険なパターン」を
+  **一発で** `findings.json`(schemaVersion 1.0)に自動抽出する。完全オフライン・
+  標準ライブラリのみ・読み取り専用(証跡ディレクトリのファイル以外に触れない)。
+  実行時は Critical/High を stderr に即時ランキング表示する。
+- **到達可能性(reachability)でseverityを補正する**(`attack-paths.md` AP-1)。
+  ルール単体ではなく「実際に公網から届くか」で判断する:
+  - 安全组: `0.0.0.0/0`(`::/0` 含む)ingress を、まず全ポート(基準Critical)・
+    機微ポート 22/3389/3306/5432/6379/27017/1433/9200/8080… (基準High/Critical)・
+    Web 80/443のみ(Low=正常公開はノイズ化しない)・その他(Medium)に分類し、
+    次に **アタッチ先インスタンスの公網IP/EIP保有で昇格/降格**する。公網IP保持
+    インスタンスに付いていれば Critical へ昇格、公網IPなしなら降格、未アタッチが
+    **証跡で確定**していれば更に降格。ECSインベントリが未取得のときは降格せず
+    基準severityを維持(fail closed、confidence=Medium)。DescribeInstancesは
+    無権限でも空を返すため、`DryRun` 権限プローブ成功時のみ空を信頼する。
+  - RDS/Redis: IPホワイトリスト `0.0.0.0/0` を、**エンドポイント種別**で補正。
+    `DBInstanceNetType=Internet` は Critical(High confidence)、`Intranet` は
+    High(公網直達なし、SSRF/横展開の的=AP-2)、証跡なしは保守的にCritical
+    (Medium confidence)。Redis `VpcAuthMode=Close`(免密)を検出し、公開時は
+    Critical + `no-auth`、単独でも Medium(`redis-password-free`)。
+  - OSS: `public-read-write`(Critical) / `public-read`(High) /
+    bucket policy の匿名(`Principal:*`)Allow(write=Critical, read=High)。
+    Block Public Access の有無を current に併記。
+- アイデンティティ経路(`attack-paths.md` AP-3):
+  - root AccessKey(Critical)、root MFA未設定(High)
+    — `GetAccountSecurityPracticeReport` / `GetAccountMFAInfo` の直接証跡。
+  - `AdministratorAccess` 付与ユーザー × 仮想MFA未バインド(High)、
+    有効AKも保持なら「コンソールMFAはAPIに効かない」旨をriskに明記。
+  - 90日超の未ローテーション有効AK(Medium)を集約。
+    admin-no-MFA と同一ユーザーなら `relatedTo` で相互リンク。
+  - 弱いパスワードポリシー(Medium)、コンソールMFA未強制(Medium)。
+  - `--include-ram-user-detail` 未収集なら Info の `EVIDENCE-*` で「AP-3未評価」を明示。
+- その他: 公開カスタムイメージ `IsPublic=true`(High、AP-7)、RDS TDE無効(Medium)、
+  有効 ActionTrail 不在(High)、組織trail不在(High)、Control Policy 未有効(High)、
+  internet向けLB(Low、観測)、公網IP保有インスタンス数(Info、露出面インベントリ)、
+  root実行advisory(Medium)。
+- **coverageGaps → `EVIDENCE-*` findings**(権限不足・打ち切り・region未指定は
+  High/Medium)。未取得を「問題なし」と読み替えない設計をレポートまで貫通。
+- cost-candidates → `COST-*`(金額は断定せずBSS裏取りを明記)。
+- attack path 連鎖: 同一アカウントの公開OSS × ActionTrail欠落(AP-5)を
+  `relatedTo` で相互リンクし、検知不能性をriskに明記。
+- 出力IDはseverity順に安定採番。マルチアカウントでは各findingに `account` を
+  付与し、`accounts-index.json` から `coverage` ブロック(未評価バナー)を自動生成。
+- `--fail-on critical|high` でCIゲート化(該当severityがあれば終了コード2)。
+- 出力は `render_report.py --strict` を警告ゼロで通る(selftestで担保)。
+- selftest にトリアージ回帰スイート(危険パターン全種の検出、到達性による
+  昇格/降格/fail-closed、クリーン資源の非検出=誤検知ゼロ、AP-3/AP-5リンク、
+  EVIDENCE化、strict契約、`--fail-on`、空証跡)を追加(+42 checks)。
+
+### Changed
+- SKILL.md の評価フローに「自動トリアージを先に走らせる」ステップを追加。
+  自動抽出は起点であり、到達性・意図・機微度の確定は人手評価で行う。
+
 ## [1.6.0] - 2026-06-20
 
 ### Added - Data protection (encryption at rest)

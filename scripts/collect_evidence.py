@@ -49,7 +49,7 @@ import sys
 import time
 from typing import Any
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 READ_ONLY_PREFIXES = ("Describe", "List", "Get", "Query", "Head")
 # Authentication actions that are NOT resource mutations. AssumeRole only mints a

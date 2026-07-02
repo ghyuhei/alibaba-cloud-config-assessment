@@ -1140,6 +1140,9 @@ def _triage_fixture(root: pathlib.Path) -> None:
         "ResourceDirectoryId": "rd-abc", "MasterAccountId": "1234567890123456",
         "RootFolderId": "r-1"}})
     rpc("resourcedirectory/delegated-admins", {"Accounts": {"Account": []}})
+    # Cloud Config: read OK but zero rules (Medium) + no account-group aggregator.
+    rpc("config/rules/ap-southeast-1", {"ConfigRules": {"ConfigRuleList": []}})
+    rpc("config/aggregators", {"AggregatorsResult": {"Aggregators": []}})
     # Databases: RDS open whitelist (Internet endpoint) + TDE disabled; RDS open
     # whitelist but intranet-only endpoint (-> High); safe RDS (clean);
     # Redis open + password-free (免密); Redis password-free but scoped whitelist.
@@ -1287,6 +1290,10 @@ def test_triage() -> None:
                   for f in by_type["disk-unencrypted"]))
     check("triage: RD enabled + no delegated admin -> Medium",
           sev("no-delegated-admin") == ["Medium"])
+    check("triage: Cloud Config read OK but zero rules -> Medium (mgmt only)",
+          sev("cloud-config-no-rules") == ["Medium"])
+    check("triage: multi-account with no Config aggregator -> Medium",
+          sev("config-no-aggregator") == ["Medium"])
     check("triage: run-as-root advisory -> Medium finding",
           sev("assessment-run-as-root") == ["Medium"])
     check("triage: public-IP inventory Info present",
@@ -1392,6 +1399,23 @@ def test_triage() -> None:
     with contextlib.redirect_stderr(io.StringIO()):
         rc_clean = tf.main([str(empty2), "-o", str(cli_dir / "empty.json"), "--fail-on", "high"])
     check("triage: --fail-on high exits 0 when nothing found", rc_clean == 0)
+
+    # Cloud Config negative: when rules DO exist, no no-rules finding; and when
+    # config was never read (no file), stay silent (not a clean-wash).
+    cfg = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-cfg-"))
+    (cfg / "raw/config/rules").mkdir(parents=True)
+    (cfg / "manifest.json").write_text(json.dumps({
+        "regions": ["ap-southeast-1"], "assessedAccountId": "1"}), encoding="utf-8")
+    (cfg / "raw/config/rules/ap-southeast-1.json").write_text(json.dumps({
+        "ok": True, "data": {"ConfigRules": {"ConfigRuleList": [{"ConfigRuleId": "cr-1"}]}}}),
+        encoding="utf-8")
+    cfg_types = {f.get("findingType") for f in tf.build_findings(cfg)["findings"]}
+    check("triage: Cloud Config with rules present -> no no-rules finding",
+          "cloud-config-no-rules" not in cfg_types)
+    unread = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-cfgn-"))
+    (unread / "manifest.json").write_text(json.dumps({"regions": ["ap-southeast-1"]}), encoding="utf-8")
+    check("triage: Cloud Config never read -> silent (no clean-wash)",
+          "cloud-config-no-rules" not in {f.get("findingType") for f in tf.build_findings(unread)["findings"]})
 
     # ActionTrail delivery integrity (Round A): a trail delivering to a bucket
     # that is itself public = the audit log is world-readable (Critical toxic

@@ -999,6 +999,44 @@ class Triage:
             confidence="High", externalExposure=False, tags=["disk", "encryption-at-rest"],
         )
 
+    @staticmethod
+    def _read_ok(rec: Any) -> bool:
+        """A read is usable if it succeeded (ok) or is a paginated aggregate."""
+        return isinstance(rec, dict) and (rec.get("ok") is True or rec.get("aggregated") is True)
+
+    def detect_cloud_config(self, scope: str, account_label: str) -> None:
+        """Detection coverage: Cloud Config (配置审计) rules are the deterministic,
+        continuous compliance check. Zero rules across every readable region means
+        no config-drift / compliance monitoring is in place. Only fires when at
+        least one region was actually read (else it's a coverage gap, not 'clean')."""
+        account = self._account(scope, account_label)
+        read_ok = False
+        total = 0
+        for region in self.ev.regions:
+            rec = self.ev.record(scope, f"config/rules/{region}")
+            if not self._read_ok(rec):
+                continue
+            read_ok = True
+            total += len(_as_list(_dig(rec.get("data"), "ConfigRules", "ConfigRuleList")))
+        if read_ok and total == 0:
+            self.fb.add(
+                "CONFIG", severity="Medium", pillar="security", domain="config",
+                account=account, findingType="cloud-config-no-rules",
+                title="Cloud Config のルールが無い(設定コンプライアンス監視が未整備)",
+                scope=f"{account_label} / {', '.join(self.ev.regions)}",
+                evidence=f"raw/{scope + '/' if scope else ''}config/rules/<region>.json → ルール0件",
+                current="読み取れた全リージョンで Cloud Config ルールが0件",
+                expected="等保2.0/CIS等のコンプライアンスパック、または主要リソースの設定ルールを適用し継続監視",
+                gap="設定ドリフト・非準拠(public化・暗号化欠如・監査無効化など)を継続検知できない",
+                risk="逸脱が検知されず放置される。監査時に準拠を証明できない",
+                priorityReason="他findingの再発防止(継続検知)が効かない。別のCSPM運用があるなら受容可。",
+                remediation="Cloud Config を有効化しコンプライアンスパック/ルールを適用。"
+                            "マルチアカウントはアカウントグループ(Aggregator)で中央集約。",
+                validation="ListConfigRules に有効ルールがあり、非準拠が運用されている",
+                confidence="Medium",  # 別手段(Security Center/3rd party)で代替の可能性
+                externalExposure=False, tags=["cloud-config", "cspm", "detection"],
+            )
+
     def detect_rd_governance(self) -> None:
         """Resource Directory governance (management scope): if RD is enabled but
         no delegated administrator exists, audit/security work runs from the
@@ -1030,6 +1068,26 @@ class Triage:
                 validation="ListDelegatedAdministrators に監査/セキュリティアカウントが登録済み",
                 confidence="Medium",  # 委任は任意運用。組織方針次第で受容もあり得る
                 externalExposure=False, tags=["resource-directory", "delegated-admin"],
+            )
+
+        # Multi-account Config aggregation: an RD without a Cloud Config account
+        # group means compliance is evaluated per-account, never centrally.
+        agg_rec = self.ev.record("", "config/aggregators")
+        if self.multi_account and self._read_ok(agg_rec) and not _as_list(
+                _dig(agg_rec.get("data"), "AggregatorsResult", "Aggregators")):
+            self.fb.add(
+                "CONFIG", severity="Medium", pillar="security", domain="config",
+                findingType="config-no-aggregator",
+                title="Cloud Config のアカウントグループ(集約)が未構成",
+                scope="Resource Directory 全体",
+                evidence="raw/config/aggregators.json → Aggregators 空",
+                current="マルチアカウントだが Cloud Config のアカウントグループが無い",
+                expected="管理/委任アカウントでアカウントグループを作り全メンバーの準拠を中央評価",
+                gap="各メンバーの設定準拠が中央から見えず横断評価できない",
+                risk="あるメンバーの非準拠(public化等)が組織横断で検知されない",
+                remediation="Cloud Config でアカウントグループ(Aggregator)を作成し全メンバーを追加。",
+                validation="ListAggregators に全メンバーを含むアカウントグループがある",
+                confidence="Medium", externalExposure=False, tags=["cloud-config", "aggregator"],
             )
 
     def detect_advisories(self) -> None:
@@ -1310,6 +1368,7 @@ class Triage:
             self.detect_ram_users(scope, account_label)
             self.detect_password_policy(scope, account_label)
             self.detect_security_preference(scope, account_label)
+            self.detect_cloud_config(scope, account_label)
             self.detect_actiontrail(scope, account_label)
         self.detect_control_policy()
         self.detect_rd_governance()

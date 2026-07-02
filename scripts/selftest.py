@@ -1166,7 +1166,8 @@ def _triage_fixture(root: pathlib.Path) -> None:
         {"SecurityIpList": "10.0.0.0/8"}]}})
     # Identity + audit + guardrails.
     rpc("ram/account-security-practice", {"AccountSecurityPracticeInfo": {
-        "AccountSecurityPracticeUserInfo": {"RootWithAccessKey": 1, "BindMfa": False}}})
+        "AccountSecurityPracticeUserInfo": {"RootWithAccessKey": 1, "BindMfa": False,
+                                            "SubUserWithUnusedAccessKey": 3}}})
     rpc("ram/account-mfa-info", {"IsMFAEnable": False})
     # RAM users: alice = admin, no MFA, stale AK (AP-3); bob = admin WITH MFA
     # (clean); carol = non-admin with stale AK (rotation only).
@@ -1277,6 +1278,9 @@ def test_triage() -> None:
     check("triage: stale active AKs aggregated (alice+carol)",
           sev("stale-access-keys") == ["Medium"]
           and any("2 ユーザー" in f["title"] for f in by_type["stale-access-keys"]))
+    check("triage: unused AccessKey account metric -> Medium (count shown)",
+          sev("unused-access-keys") == ["Medium"]
+          and any("3 名" in f["title"] for f in by_type["unused-access-keys"]))
     check("triage: AP-3 admin-no-MFA <-> stale-AK cross-linked",
           by_type["admin-user-no-mfa"][0]["id"] in by_type["stale-access-keys"][0].get("relatedTo", []))
     check("triage: weak password policy -> Medium", sev("weak-password-policy") == ["Medium"])

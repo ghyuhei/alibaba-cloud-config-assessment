@@ -770,6 +770,30 @@ class Triage:
                 confidence=confidence, externalExposure=False, tags=["root", "mfa"],
             )
 
+        # The account's own security-practice metric flags RAM users holding an
+        # UNUSED AccessKey — a standing credential-leak surface (AP-3 fuel). This
+        # signal is available WITHOUT --include-ram-user-detail, so it catches
+        # key hygiene even on a light scan (distinct from the stale/rotation axis).
+        unused = _find_first(practice, re.compile(r"^SubUserWithUnusedAccessKey$", re.IGNORECASE))
+        unused_n = unused if isinstance(unused, int) and not isinstance(unused, bool) else None
+        if (unused_n is not None and unused_n > 0) or (unused_n is None and _truthy_flag(unused)):
+            count_txt = f"{unused_n} 名" if unused_n is not None else "あり"
+            self.fb.add(
+                "RAM", severity="Medium", pillar="security", domain="ram",
+                account=account, findingType="unused-access-keys",
+                title=f"未使用の AccessKey を持つ RAM ユーザーが存在 ({count_txt})",
+                scope=f"{account_label}",
+                evidence=f"raw/{scope + '/' if scope else ''}ram/account-security-practice.json "
+                         "→ SubUserWithUnusedAccessKey",
+                current=f"アカウントのセキュリティ診断が、未使用AccessKeyを持つRAMユーザーを {count_txt} 報告",
+                expected="未使用AccessKeyは削除。必要な自動化はロール/STSへ。AKは定期ローテーション",
+                gap="使われていない静的資格情報が放置されている",
+                risk="コード/ログ/イメージへの混入や過去の漏えいが今も有効な鍵として残る(AP-3)",
+                remediation="GetAccessKeyLastUsed で未使用AKを特定し削除。発行元をSTS/ロールへ移行。",
+                validation="GetAccountSecurityPracticeReport の未使用AK件数が0",
+                confidence="High", externalExposure=False, tags=["ram", "access-key", "unused"],
+            )
+
     def detect_ram_users(self, scope: str, account_label: str) -> None:
         """AP-3: AdministratorAccess user without MFA (+ active AK) and stale
         active AccessKeys. Uses the per-user detail collected with

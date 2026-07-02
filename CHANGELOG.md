@@ -16,6 +16,9 @@
   コンプライアンス監視が未整備」を CONFIG Medium で検出(逸脱の継続検知が効かない)。
   最低1リージョンを実際に読めた場合のみ発火(未取得は coverage gap 扱いで clean-wash しない)。
   マルチアカウントでアカウントグループ(Aggregator)未構成なら CONFIG Medium。
+- **未使用 AccessKey(アカウント診断metric)**: `GetAccountSecurityPracticeReport` の
+  `SubUserWithUnusedAccessKey` から、未使用AKを持つRAMユーザーの存在を RAM Medium で
+  検出。`--include-ram-user-detail` なしでも効く(鍵の年齢/ローテーションとは別軸のAP-3燃料)。
 
 ## [1.7.0] - 2026-07-03
 

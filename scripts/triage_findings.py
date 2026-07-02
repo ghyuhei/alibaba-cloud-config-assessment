@@ -88,6 +88,15 @@ def _as_list(value: Any) -> list[Any]:
     return []
 
 
+def _str_list(value: Any) -> list[str]:
+    """Normalize an array-of-strings field that Alibaba may serialize as a single
+    bare string. Returns only the string elements (a nested {"IpAddress": [...]}
+    style wrapper is NOT unwrapped here — callers pass the already-dug leaf)."""
+    if isinstance(value, str):
+        return [value] if value else []
+    return [v for v in _as_list(value) if isinstance(v, str)]
+
+
 def _find_first(obj: Any, key_pattern: re.Pattern[str]) -> Any:
     """Recursively return the first value whose key matches ``key_pattern``.
 
@@ -335,24 +344,7 @@ class Triage:
                 )
                 if not bpa_on:
                     self._public_buckets.setdefault(account_label, {})[bucket] = fid
-                    # A world-WRITABLE bucket with no versioning cannot be recovered
-                    # after anonymous overwrite/delete (ransom/tamper) — compound risk.
-                    if self._oss_versioning_enabled(scope, bucket) is False:
-                        rid = self.fb.add(
-                            "DATA", severity="Medium", pillar="security", domain="data",
-                            account=account, findingType="oss-public-write-no-versioning",
-                            title=f"匿名書き込み可バケットにバージョニングなし(復旧不可): {bucket}",
-                            scope=f"{account_label} / oss://{bucket}",
-                            evidence=f"raw/{scope + '/' if scope else ''}oss/versioning/{bucket}.json → Status≠Enabled",
-                            current="public-read-write かつバケットバージョニングが無効",
-                            expected="バージョニング有効(できれば WORM/保持ポリシー)+アクセスログ",
-                            gap="匿名の上書き・削除が発生しても以前の版に戻せない",
-                            risk="ランサム的な暗号化上書き・データ破壊からの復旧手段がない。ログもなければ追跡も不可",
-                            remediation="まずACLをprivate化(EXPOSURE)。並行してバージョニング+アクセスログを有効化。",
-                            validation="get-bucket-versioning が Status=Enabled",
-                            confidence="High", externalExposure=False, tags=["oss", "versioning", "recovery"],
-                        )
-                        self._link(rid, fid)
+                    self._oss_public_hygiene(scope, account, account_label, bucket, fid, is_write=True)
             elif acl == "public-read":
                 sev = "Medium" if bpa_on else "High"
                 fid = self.fb.add(
@@ -374,7 +366,60 @@ class Triage:
                 )
                 if not bpa_on:
                     self._public_buckets.setdefault(account_label, {})[bucket] = fid
+                    self._oss_public_hygiene(scope, account, account_label, bucket, fid, is_write=False)
             self._detect_oss_policy(scope, account_label, account, bucket)
+
+    def _oss_public_hygiene(self, scope: str, account: str | None, account_label: str,
+                            bucket: str, exposure_fid: str, is_write: bool) -> None:
+        """Compound risks on an effectively-public bucket: no versioning (a
+        world-writable bucket can't recover from anonymous tamper/ransom) and no
+        access logging (exfiltration can't be detected or traced). Linked to the
+        exposure finding so the report shows the full picture."""
+        raw_prefix = f"raw/{scope + '/' if scope else ''}oss"
+        if is_write and self._oss_versioning_enabled(scope, bucket) is False:
+            rid = self.fb.add(
+                "DATA", severity="Medium", pillar="security", domain="data",
+                account=account, findingType="oss-public-write-no-versioning",
+                title=f"匿名書き込み可バケットにバージョニングなし(復旧不可): {bucket}",
+                scope=f"{account_label} / oss://{bucket}",
+                evidence=f"{raw_prefix}/versioning/{bucket}.json → Status≠Enabled",
+                current="public-read-write かつバケットバージョニングが無効",
+                expected="バージョニング有効(できれば WORM/保持ポリシー)+アクセスログ",
+                gap="匿名の上書き・削除が発生しても以前の版に戻せない",
+                risk="ランサム的な暗号化上書き・データ破壊からの復旧手段がない。ログもなければ追跡も不可",
+                remediation="まずACLをprivate化(EXPOSURE)。並行してバージョニング+アクセスログを有効化。",
+                validation="get-bucket-versioning が Status=Enabled",
+                confidence="High", externalExposure=False, tags=["oss", "versioning", "recovery"],
+            )
+            self._link(rid, exposure_fid)
+        if self._oss_logging_enabled(scope, bucket) is False:
+            lid = self.fb.add(
+                "DATA", severity="Low", pillar="security", domain="data",
+                account=account, findingType="oss-public-no-logging",
+                title=f"公開バケットにアクセスログなし(持ち出しを追跡不能): {bucket}",
+                scope=f"{account_label} / oss://{bucket}",
+                evidence=f"{raw_prefix}/logging/{bucket}.json → LoggingEnabled なし",
+                current="公開状態のバケットでアクセスログ(バケットロギング)が無効",
+                expected="公開/機微バケットはアクセスログを別バケットへ記録し、異常アクセスを検知",
+                gap="誰が何を持ち出したか(または改ざんしたか)を後から追えない",
+                risk="漏えい/改ざんの発生・範囲・時期を特定できず、インシデント対応と法対応が困難",
+                remediation="バケットのアクセスログを有効化(ログ先は非公開バケット)。まずACLをprivate化。",
+                validation="get-bucket-logging に LoggingEnabled がある",
+                confidence="High", externalExposure=False, tags=["oss", "logging", "detection"],
+            )
+            self._link(lid, exposure_fid)
+
+    def _oss_logging_enabled(self, scope: str, bucket: str) -> bool | None:
+        """True/False if bucket access-logging state is known, else None.
+        get-bucket-logging returns BucketLoggingStatus.LoggingEnabled.TargetBucket
+        when on, and an empty status when off."""
+        raw = self.ev.stdout(scope, f"oss/logging/{bucket}")
+        if raw is None:
+            return None
+        try:
+            return _find_first(json.loads(raw), re.compile(r"^TargetBucket$", re.IGNORECASE)) is not None
+        except json.JSONDecodeError:
+            return None
 
     def _detect_oss_policy(self, scope: str, account_label: str, account: str | None, bucket: str) -> None:
         raw = self.ev.stdout(scope, f"oss/policy/{bucket}")
@@ -482,20 +527,24 @@ class Triage:
         if not instances:
             probe = self.ev.record(scope, f"ecs/instances-permission-probe/{region}")
             if not (isinstance(probe, dict) and probe.get("ok") is True):
+                self._inst_cache[cache_key] = ({}, False)
                 return {}, False
         by_sg: dict[str, list[dict[str, Any]]] = {}
         for inst in instances:
             if not isinstance(inst, dict):
                 continue
-            ips = [ip for ip in _as_list(_dig(inst, "PublicIpAddress", "IpAddress")) if isinstance(ip, str) and ip]
+            # These fields are arrays, but Alibaba can serialize a single element
+            # as a bare string; _str_list wraps that so we don't drop a public IP
+            # or a security-group association (which would weaken the correlation).
+            ips = [ip for ip in _str_list(_dig(inst, "PublicIpAddress", "IpAddress")) if ip]
             eip = _dig(inst, "EipAddress", "IpAddress")
             if isinstance(eip, str) and eip:
                 ips.append(eip)
             entry = {"id": str(inst.get("InstanceId") or "?"),
                      "name": str(inst.get("InstanceName") or ""),
                      "public": bool(ips), "ip": ips[0] if ips else None}
-            for sg in _as_list(_dig(inst, "SecurityGroupIds", "SecurityGroupId")):
-                if isinstance(sg, str) and sg:
+            for sg in _str_list(_dig(inst, "SecurityGroupIds", "SecurityGroupId")):
+                if sg:
                     by_sg.setdefault(sg, []).append(entry)
         self._inst_cache[cache_key] = (by_sg, True)
         return by_sg, True

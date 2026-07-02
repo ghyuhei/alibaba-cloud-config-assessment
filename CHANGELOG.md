@@ -41,6 +41,12 @@
   優先**して先頭へ(最も到達の深いリスクを先に読ませる)。overview に複合リスク件数と
   「同一設定不備が最大Nアカウントに横断」を明示。`report.constraints` に coverageGaps 件数、
   中国partitionでは `expectedStateBasis` を等保2.0(MLPS)基調に切替。
+- **公開バケットのアクセスログ欠如**: 公開バケットで `get-bucket-logging` が無効なら
+  「持ち出しを追跡不能」を DATA Low で検出し EXPOSURE と相互リンク。OSS の
+  バージョニング/ロギング判定を `_oss_public_hygiene` に集約。
+- **堅牢性**: Alibaba が単一要素配列を bare string で返すケース(`PublicIpAddress.IpAddress`、
+  `SecurityGroupIds.SecurityGroupId`)を `_str_list` で吸収。到達性補正が公網IP/安全组紐付けを
+  取りこぼさない。単一ルールを bare object で返す安全组も処理(クラッシュしない)。
 
 ## [1.7.0] - 2026-07-03
 

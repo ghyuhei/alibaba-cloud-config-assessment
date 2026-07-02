@@ -1103,6 +1103,8 @@ def _triage_fixture(root: pathlib.Path) -> None:
     oss("oss/stat/prod-assets", "Bucket: prod-assets\nACL: public-read-write\n")
     # World-writable bucket with versioning NOT enabled -> unrecoverable (Round D).
     oss("oss/versioning/prod-assets", json.dumps({"VersioningConfiguration": {"Status": "Suspended"}}))
+    # ...and access logging disabled -> exfiltration untraceable (Round G).
+    oss("oss/logging/prod-assets", json.dumps({"BucketLoggingStatus": {}}))
     oss("oss/stat/internal-data", "Bucket: internal-data\nACL: private\n")
     oss("oss/stat/web-static", "Bucket: web-static\nACL: private\n")
     oss("oss/policy/web-static", json.dumps({"Statement": [{
@@ -1277,6 +1279,9 @@ def test_triage() -> None:
           sev("oss-public-write-no-versioning") == ["Medium"]
           and any(by_type["oss-public-write"][0]["id"] in f.get("relatedTo", [])
                   for f in by_type["oss-public-write-no-versioning"]))
+    check("triage: public bucket without access logging -> Low, linked to exposure",
+          "Low" in sev("oss-public-no-logging")
+          and any(f.get("relatedTo") for f in by_type["oss-public-no-logging"]))
     # Reachability correlation (attack-paths.md AP-1):
     check("triage: SG SSH open + public-IP instance -> escalated Critical",
           sg_sev("sg-open22") == ["Critical"])
@@ -1425,6 +1430,30 @@ def test_triage() -> None:
     check("triage: reachability fires on paginated aggregate inventory (no `ok` field)",
           any(f.get("findingType") == "sg-open-ingress" and f["severity"] == "Critical"
               for f in agg_doc["findings"]))
+
+    # Robustness: Alibaba can serialize a single-element array as a bare string.
+    # Reachability must still correlate a bare-string SG id / public IP, and
+    # malformed shapes must never crash the triage.
+    bs = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-bare-"))
+    (bs / "raw/ecs/sg-attribute/ap-southeast-1").mkdir(parents=True)
+    (bs / "raw/ecs/instances").mkdir(parents=True)
+    (bs / "manifest.json").write_text(json.dumps({
+        "regions": ["ap-southeast-1"], "assessedAccountId": "1"}), encoding="utf-8")
+    (bs / "raw/ecs/sg-attribute/ap-southeast-1/sg-b.json").write_text(json.dumps({
+        "ok": True, "data": {"Permissions": {"Permission": {  # single rule as a bare object
+            "Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+            "PortRange": "22/22", "SourceCidrIp": "0.0.0.0/0"}}}}), encoding="utf-8")
+    (bs / "raw/ecs/instances/ap-southeast-1.json").write_text(json.dumps({
+        "ok": True, "data": {"Instances": {"Instance": [{
+            "InstanceId": "i-b", "PublicIpAddress": {"IpAddress": "47.1.1.1"},  # bare string
+            "SecurityGroupIds": {"SecurityGroupId": "sg-b"}}]}}}), encoding="utf-8")  # bare string
+    bs_findings = tf.build_findings(bs)["findings"]
+    check("triage: bare-string SG id + public IP still escalates to Critical",
+          any(f.get("findingType") == "sg-open-ingress" and f["severity"] == "Critical"
+              and "reachable-public" in f.get("tags", []) for f in bs_findings))
+    check("triage: _str_list wraps bare string / drops non-strings",
+          tf._str_list("x") == ["x"] and tf._str_list(["a", 1, "b"]) == ["a", "b"]
+          and tf._str_list(None) == [] and tf._str_list("") == [])
 
     # An empty evidence dir must not fabricate findings or crash.
     empty = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-empty-"))

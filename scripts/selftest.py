@@ -1087,6 +1087,8 @@ def _triage_fixture(root: pathlib.Path) -> None:
     # latent not live). Account-level BPA record present and disabled.
     oss("oss/public-access-block", json.dumps({"PublicAccessBlockConfiguration": {"BlockPublicAccess": False}}))
     oss("oss/stat/prod-assets", "Bucket: prod-assets\nACL: public-read-write\n")
+    # World-writable bucket with versioning NOT enabled -> unrecoverable (Round D).
+    oss("oss/versioning/prod-assets", json.dumps({"VersioningConfiguration": {"Status": "Suspended"}}))
     oss("oss/stat/internal-data", "Bucket: internal-data\nACL: private\n")
     oss("oss/stat/web-static", "Bucket: web-static\nACL: private\n")
     oss("oss/policy/web-static", json.dumps({"Statement": [{
@@ -1131,6 +1133,10 @@ def _triage_fixture(root: pathlib.Path) -> None:
     rpc("ecs/images/ap-southeast-1", {"Images": {"Image": [
         {"ImageId": "m-pub", "ImageName": "golden-app", "IsPublic": True},
         {"ImageId": "m-priv", "ImageName": "internal", "IsPublic": False}]}})
+    # Load balancers: one internet-facing (Low; feeds AP-2 link), one intranet.
+    rpc("slb/load-balancers/ap-southeast-1", {"LoadBalancers": {"LoadBalancer": [
+        {"LoadBalancerId": "lb-1", "AddressType": "internet"},
+        {"LoadBalancerId": "lb-2", "AddressType": "intranet"}]}})
     # Disks: two unencrypted (Medium, aggregated), one encrypted (clean).
     rpc("ecs/disks/ap-southeast-1", {"Disks": {"Disk": [
         {"DiskId": "d-1", "Encrypted": False}, {"DiskId": "d-2", "Encrypted": False},
@@ -1241,6 +1247,10 @@ def test_triage() -> None:
           any("bpa-guarded" in f["title"] and f["severity"] == "High"
               for f in by_type.get("oss-public-write", [])))
     check("triage: anonymous bucket-policy read -> High", sev("oss-anonymous-policy-read") == ["High"])
+    check("triage: world-writable bucket w/o versioning -> Medium, linked to exposure",
+          sev("oss-public-write-no-versioning") == ["Medium"]
+          and any(by_type["oss-public-write"][0]["id"] in f.get("relatedTo", [])
+                  for f in by_type["oss-public-write-no-versioning"]))
     # Reachability correlation (attack-paths.md AP-1):
     check("triage: SG SSH open + public-IP instance -> escalated Critical",
           sg_sev("sg-open22") == ["Critical"])
@@ -1302,6 +1312,12 @@ def test_triage() -> None:
           sev("assessment-run-as-root") == ["Medium"])
     check("triage: public-IP inventory Info present",
           sev("public-ip-inventory") == ["Info"])
+    # AP-2 review link: internet LB + public DB in same account -> linked, no escalation.
+    check("triage: AP-2 internet-LB linked to public DB (review-only)",
+          bool(by_type.get("internet-facing-lb"))
+          and bool(by_type["internet-facing-lb"][0].get("relatedTo"))
+          and "AP-2" in by_type["internet-facing-lb"][0].get("risk", "")
+          and by_type["internet-facing-lb"][0]["severity"] == "Low")
     check("triage: no ActionTrail -> High", sev("actiontrail-missing") == ["High"])
     check("triage: Control Policy disabled -> High",
           any(f["id"].startswith("CP-") and f["severity"] == "High" for f in findings))
@@ -1403,6 +1419,20 @@ def test_triage() -> None:
     with contextlib.redirect_stderr(io.StringIO()):
         rc_clean = tf.main([str(empty2), "-o", str(cli_dir / "empty.json"), "--fail-on", "high"])
     check("triage: --fail-on high exits 0 when nothing found", rc_clean == 0)
+
+    # Versioning negative: a world-writable bucket WITH versioning enabled must
+    # not raise the recovery finding.
+    verd = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-ver-"))
+    (verd / "raw/oss/stat").mkdir(parents=True)
+    (verd / "raw/oss/versioning").mkdir(parents=True)
+    (verd / "manifest.json").write_text(json.dumps({"regions": [], "assessedAccountId": "1"}), encoding="utf-8")
+    (verd / "raw/oss/stat/w.json").write_text(json.dumps({
+        "ok": True, "stdout": "Bucket: w\nACL: public-read-write\n"}), encoding="utf-8")
+    (verd / "raw/oss/versioning/w.json").write_text(json.dumps({
+        "ok": True, "stdout": json.dumps({"VersioningConfiguration": {"Status": "Enabled"}})}), encoding="utf-8")
+    ver_types = {f.get("findingType") for f in tf.build_findings(verd)["findings"]}
+    check("triage: world-writable bucket WITH versioning -> no recovery finding",
+          "oss-public-write-no-versioning" not in ver_types and "oss-public-write" in ver_types)
 
     # Cloud Config negative: when rules DO exist, no no-rules finding; and when
     # config was never read (no file), stay silent (not a clean-wash).

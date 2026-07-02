@@ -19,6 +19,12 @@
 - **未使用 AccessKey(アカウント診断metric)**: `GetAccountSecurityPracticeReport` の
   `SubUserWithUnusedAccessKey` から、未使用AKを持つRAMユーザーの存在を RAM Medium で
   検出。`--include-ram-user-detail` なしでも効く(鍵の年齢/ローテーションとは別軸のAP-3燃料)。
+- **匿名書き込み可バケットのバージョニング欠如**: public-read-write かつ(BPA遮断なし)
+  バケットで `get-bucket-versioning` が Status≠Enabled の場合、「匿名の上書き・削除から
+  復旧できない」を DATA Medium で検出し、該当 EXPOSURE finding と相互リンク。
+- **AP-2 レビューリンク**: 同一アカウントに internet向けLB と 公開/開放DB が併存する場合、
+  SSRF/内部到達で刺さり得る経路として相互リンク+`要確認` note を付与(severityは上げない。
+  バックエンド対応は証跡にないため誇張しない)。`_link` ヘルパで attack-path リンクを共通化。
 
 ## [1.7.0] - 2026-07-03
 

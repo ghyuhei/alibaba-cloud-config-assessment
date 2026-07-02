@@ -335,6 +335,24 @@ class Triage:
                 )
                 if not bpa_on:
                     self._public_buckets.setdefault(account_label, {})[bucket] = fid
+                    # A world-WRITABLE bucket with no versioning cannot be recovered
+                    # after anonymous overwrite/delete (ransom/tamper) — compound risk.
+                    if self._oss_versioning_enabled(scope, bucket) is False:
+                        rid = self.fb.add(
+                            "DATA", severity="Medium", pillar="security", domain="data",
+                            account=account, findingType="oss-public-write-no-versioning",
+                            title=f"匿名書き込み可バケットにバージョニングなし(復旧不可): {bucket}",
+                            scope=f"{account_label} / oss://{bucket}",
+                            evidence=f"raw/{scope + '/' if scope else ''}oss/versioning/{bucket}.json → Status≠Enabled",
+                            current="public-read-write かつバケットバージョニングが無効",
+                            expected="バージョニング有効(できれば WORM/保持ポリシー)+アクセスログ",
+                            gap="匿名の上書き・削除が発生しても以前の版に戻せない",
+                            risk="ランサム的な暗号化上書き・データ破壊からの復旧手段がない。ログもなければ追跡も不可",
+                            remediation="まずACLをprivate化(EXPOSURE)。並行してバージョニング+アクセスログを有効化。",
+                            validation="get-bucket-versioning が Status=Enabled",
+                            confidence="High", externalExposure=False, tags=["oss", "versioning", "recovery"],
+                        )
+                        self._link(rid, fid)
             elif acl == "public-read":
                 sev = "Medium" if bpa_on else "High"
                 fid = self.fb.add(
@@ -420,6 +438,21 @@ class Triage:
             return _truthy_flag(_find_first(json.loads(raw), re.compile(r"blockpublicaccess", re.IGNORECASE)))
         except json.JSONDecodeError:
             return None
+
+    def _oss_versioning_enabled(self, scope: str, bucket: str) -> bool | None:
+        """True/False if the bucket versioning state is known, else None.
+        get-bucket-versioning returns Status=Enabled/Suspended, or an empty
+        config (no Status) when versioning was never turned on."""
+        raw = self.ev.stdout(scope, f"oss/versioning/{bucket}")
+        if raw is None:
+            return None
+        try:
+            status = _find_first(json.loads(raw), re.compile(r"^Status$", re.IGNORECASE))
+        except json.JSONDecodeError:
+            return None
+        if status is None:
+            return False  # valid empty config == versioning never enabled
+        return str(status).strip().lower() == "enabled"
 
     def _instances_by_sg(self, scope: str, region: str) -> tuple[dict[str, list[dict[str, Any]]], bool]:
         """Map SecurityGroupId -> attached instances (with public-IP info).
@@ -1347,35 +1380,53 @@ class Triage:
 
     # ---- attack-path linking --------------------------------------------
     def link_attack_paths(self) -> None:
-        """Conservative toxic-combination linking on evidence we actually have.
+        """Conservative toxic-combination linking on evidence we actually have
+        (attack-paths.md). Reachability we can't prove is flagged, not asserted.
 
-        AP-5: a public OSS bucket + no audit trail in the SAME account means a
-        leak is neither prevented nor detectable — cross-link them so the report
-        shows the chain (external-exposure.md / attack-paths.md)."""
-        by_account_exposure: dict[str, list[str]] = {}
+        AP-5: public OSS bucket + no audit trail in the SAME account = a leak that
+        is neither prevented nor detectable.
+        AP-2: an internet-facing LB + an open/public database in the same account
+        is a plausible SSRF/pivot path — linked for review, NOT escalated (the
+        backend mapping isn't in evidence)."""
+        exposure_by_account: dict[str, list[str]] = {}
         audit_by_account: dict[str, str] = {}
+        lb_by_account: dict[str, list[str]] = {}
+        db_by_account: dict[str, list[str]] = {}
         for f in self.fb.findings:
             acct = f.get("account") or "management"
-            if f.get("findingType", "").startswith("oss-public") and f["severity"] in ("Critical", "High"):
-                by_account_exposure.setdefault(acct, []).append(f["id"])
-            if f.get("findingType") == "actiontrail-missing":
+            ftype = f.get("findingType", "")
+            if ftype.startswith("oss-public") and f["severity"] in ("Critical", "High"):
+                exposure_by_account.setdefault(acct, []).append(f["id"])
+            if ftype == "actiontrail-missing":
                 audit_by_account[acct] = f["id"]
-        for acct, exposure_ids in by_account_exposure.items():
-            audit_id = audit_by_account.get(acct) or audit_by_account.get("management")
+            if ftype == "internet-facing-lb":
+                lb_by_account.setdefault(acct, []).append(f["id"])
+            if ftype == "db-whitelist-open":
+                db_by_account.setdefault(acct, []).append(f["id"])
+
+        # AP-5
+        for acct, exposure_ids in exposure_by_account.items():
+            audit_id = audit_by_account.get(acct)
             if not audit_id:
                 continue
+            for eid in exposure_ids:
+                self._link(eid, audit_id)
             for f in self.fb.findings:
-                if f["id"] in exposure_ids:
-                    f.setdefault("relatedTo", [])
-                    if audit_id not in f["relatedTo"]:
-                        f["relatedTo"].append(audit_id)
+                if f["id"] in exposure_ids and "AP-5" not in f.get("risk", ""):
+                    f["risk"] = (f.get("risk", "") + " 監査証跡が無いため漏えい/改ざんを検知できない(AP-5)。").strip()
+
+        # AP-2 (review-only link + note, no severity change)
+        for acct, lb_ids in lb_by_account.items():
+            db_ids = db_by_account.get(acct)
+            if not db_ids:
+                continue
+            for lid in lb_ids:
+                for did in db_ids:
+                    self._link(lid, did)
+                for f in self.fb.findings:
+                    if f["id"] == lid and "AP-2" not in f.get("risk", ""):
                         f["risk"] = (f.get("risk", "")
-                                     + " 監査証跡が無いため漏えい/改ざんを検知できない(AP-5)。").strip()
-                if f["id"] == audit_id:
-                    f.setdefault("relatedTo", [])
-                    for eid in exposure_ids:
-                        if eid not in f["relatedTo"]:
-                            f["relatedTo"].append(eid)
+                                     + " 要確認: 公開LB配下のアプリからSSRF/内部到達で公開DBに刺さる経路がないか(AP-2)。").strip()
 
     # ---- orchestration ---------------------------------------------------
     def run(self) -> None:

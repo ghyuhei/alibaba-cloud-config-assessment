@@ -3,6 +3,112 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.8.0] - 2026-07-03 — KMS 鍵ポスチャ(コレクタ + トリアージ)
+
+### Added
+- **コレクタ: CMKごとに `DescribeKey`(確認済・読み取り専用)を収集**。`ListKeys` は
+  KeyId しか返さないため、ローテーション/KeyState が見えなかった。`_expand_kms_keys` は
+  identifier ガード + `--max-kms-keys`(既定200)で境界化。dry-run 計画にも明示。
+- **トリアージ: KMS 検出**:
+  - 削除予定(`KeyState=PendingDeletion`)の CMK → KMS Medium(使用中なら暗号化データが
+    復号不能になる恒久喪失リスク)。
+  - 自動ローテーション無効の**対称・Aliyun_KMS由来** CMK → KMS Medium。EXTERNAL由来や
+    非対称キー(ローテーション非対象)は誤検知しない。scope 単位で集約。
+
+## [Unreleased] - トリアージ強化ラウンド(改善→Push反復)
+
+### Added
+- **監査ログ配信先の公開 = Critical toxic combination**: 有効な ActionTrail が
+  配信する OSS バケットが、detect_oss で公開判定されたバケットと一致する場合、
+  「監査ログが第三者に読める(public-read-writeなら消去・改ざんも可)」を Critical で
+  検出し、該当 OSS finding と相互リンク(AP-5の最悪形)。侵入者が自分のログを消せる。
+- **ActionTrail 全リージョン非対応**(`TrailRegion≠All`、フィールドが存在する場合のみ)を
+  Medium で検出(未監査regionを攻撃者が選ぶ穴)。フィールド不在の古い応答では発火しない。
+- **Cloud Config 検知カバレッジ**: 読み取れた全リージョンでルール0件なら「設定
+  コンプライアンス監視が未整備」を CONFIG Medium で検出(逸脱の継続検知が効かない)。
+  最低1リージョンを実際に読めた場合のみ発火(未取得は coverage gap 扱いで clean-wash しない)。
+  マルチアカウントでアカウントグループ(Aggregator)未構成なら CONFIG Medium。
+- **未使用 AccessKey(アカウント診断metric)**: `GetAccountSecurityPracticeReport` の
+  `SubUserWithUnusedAccessKey` から、未使用AKを持つRAMユーザーの存在を RAM Medium で
+  検出。`--include-ram-user-detail` なしでも効く(鍵の年齢/ローテーションとは別軸のAP-3燃料)。
+- **匿名書き込み可バケットのバージョニング欠如**: public-read-write かつ(BPA遮断なし)
+  バケットで `get-bucket-versioning` が Status≠Enabled の場合、「匿名の上書き・削除から
+  復旧できない」を DATA Medium で検出し、該当 EXPOSURE finding と相互リンク。
+- **AP-2 レビューリンク**: 同一アカウントに internet向けLB と 公開/開放DB が併存する場合、
+  SSRF/内部到達で刺さり得る経路として相互リンク+`要確認` note を付与(severityは上げない。
+  バックエンド対応は証跡にないため誇張しない)。`_link` ヘルパで attack-path リンクを共通化。
+- **エグゼクティブサマリの強化**: `topRisks` は**連鎖(toxic combination)している finding を
+  優先**して先頭へ(最も到達の深いリスクを先に読ませる)。overview に複合リスク件数と
+  「同一設定不備が最大Nアカウントに横断」を明示。`report.constraints` に coverageGaps 件数、
+  中国partitionでは `expectedStateBasis` を等保2.0(MLPS)基調に切替。
+- **公開バケットのアクセスログ欠如**: 公開バケットで `get-bucket-logging` が無効なら
+  「持ち出しを追跡不能」を DATA Low で検出し EXPOSURE と相互リンク。OSS の
+  バージョニング/ロギング判定を `_oss_public_hygiene` に集約。
+- **堅牢性**: Alibaba が単一要素配列を bare string で返すケース(`PublicIpAddress.IpAddress`、
+  `SecurityGroupIds.SecurityGroupId`)を `_str_list` で吸収。到達性補正が公網IP/安全组紐付けを
+  取りこぼさない。単一ルールを bare object で返す安全组も処理(クラッシュしない)。
+
+## [1.7.0] - 2026-07-03
+
+### Added - 決定論的トリアージエンジン `scripts/triage_findings.py`
+- 収集済み証跡(`raw/` + `manifest.json`)から「本当に危険なパターン」を
+  **一発で** `findings.json`(schemaVersion 1.0)に自動抽出する。完全オフライン・
+  標準ライブラリのみ・読み取り専用(証跡ディレクトリのファイル以外に触れない)。
+  実行時は Critical/High を stderr に即時ランキング表示する。
+- **到達可能性(reachability)でseverityを補正する**(`attack-paths.md` AP-1)。
+  ルール単体ではなく「実際に公網から届くか」で判断する:
+  - 安全组: `0.0.0.0/0`(`::/0` 含む)ingress を、まず全ポート(基準Critical)・
+    機微ポート 22/3389/3306/5432/6379/27017/1433/9200/8080… (基準High/Critical)・
+    Web 80/443のみ(Low=正常公開はノイズ化しない)・その他(Medium)に分類し、
+    次に **アタッチ先インスタンスの公網IP/EIP保有で昇格/降格**する。公網IP保持
+    インスタンスに付いていれば Critical へ昇格、公網IPなしなら降格、未アタッチが
+    **証跡で確定**していれば更に降格。ECSインベントリが未取得のときは降格せず
+    基準severityを維持(fail closed、confidence=Medium)。DescribeInstancesは
+    無権限でも空を返すため、`DryRun` 権限プローブ成功時のみ空を信頼する。
+  - RDS/Redis: IPホワイトリスト `0.0.0.0/0` を、**エンドポイント種別**で補正。
+    `DBInstanceNetType=Internet` は Critical(High confidence)、`Intranet` は
+    High(公網直達なし、SSRF/横展開の的=AP-2)、証跡なしは保守的にCritical
+    (Medium confidence)。Redis `VpcAuthMode=Close`(免密)を検出し、公開時は
+    Critical + `no-auth`、単独でも Medium(`redis-password-free`)。
+  - OSS: `public-read-write`(Critical) / `public-read`(High) /
+    bucket policy の匿名(`Principal:*`)Allow(write=Critical, read=High)。
+    Block Public Access の有無を current に併記。
+- アイデンティティ経路(`attack-paths.md` AP-3):
+  - root AccessKey(Critical)、root MFA未設定(High)
+    — `GetAccountSecurityPracticeReport` / `GetAccountMFAInfo` の直接証跡。
+  - `AdministratorAccess` 付与ユーザー × 仮想MFA未バインド(High)、
+    有効AKも保持なら「コンソールMFAはAPIに効かない」旨をriskに明記。
+  - 90日超の未ローテーション有効AK(Medium)を集約。
+    admin-no-MFA と同一ユーザーなら `relatedTo` で相互リンク。
+  - 弱いパスワードポリシー(Medium)、コンソールMFA未強制(Medium)。
+  - `--include-ram-user-detail` 未収集なら Info の `EVIDENCE-*` で「AP-3未評価」を明示。
+- その他: 公開カスタムイメージ `IsPublic=true`(High、AP-7)、RDS TDE無効(Medium)、
+  **暗号化なしクラウドディスク `Encrypted=false`(Medium、scope単位で集約)**、
+  有効 ActionTrail 不在(High)、組織trail不在(High)、Control Policy 未有効(High)、
+  **RD有効かつ委任管理不在(Medium、AP-8: 管理アカウント常用)**、
+  internet向けLB(Low、観測)、公網IP保有インスタンス数(Info、露出面インベントリ)、
+  root実行advisory(Medium)。
+- **到達性補正が大規模(ページング)環境でも効くよう修正**: 複数ページのECS
+  インベントリは `aggregated=true`(`ok` フィールドなし)で保存されるため、その
+  形も受理する(修正前は大規模環境で安全组の到達性補正が無言で発火しなかった)。
+  `(scope, region)` 単位でECSインベントリ相関をメモ化。
+- **coverageGaps → `EVIDENCE-*` findings**(権限不足・打ち切り・region未指定は
+  High/Medium)。未取得を「問題なし」と読み替えない設計をレポートまで貫通。
+- cost-candidates → `COST-*`(金額は断定せずBSS裏取りを明記)。
+- attack path 連鎖: 同一アカウントの公開OSS × ActionTrail欠落(AP-5)を
+  `relatedTo` で相互リンクし、検知不能性をriskに明記。
+- 出力IDはseverity順に安定採番。マルチアカウントでは各findingに `account` を
+  付与し、`accounts-index.json` から `coverage` ブロック(未評価バナー)を自動生成。
+- `--fail-on critical|high` でCIゲート化(該当severityがあれば終了コード2)。
+- 出力は `render_report.py --strict` を警告ゼロで通る(selftestで担保)。
+- selftest にトリアージ回帰スイート(危険パターン全種の検出、到達性による
+  昇格/降格/fail-closed、クリーン資源の非検出=誤検知ゼロ、AP-3/AP-5リンク、
+  EVIDENCE化、strict契約、`--fail-on`、空証跡)を追加(+42 checks)。
+
+### Changed
+- SKILL.md の評価フローに「自動トリアージを先に走らせる」ステップを追加。
+  自動抽出は起点であり、到達性・意図・機微度の確定は人手評価で行う。
+
 ## [1.6.0] - 2026-06-20
 
 ### Added - Data protection (encryption at rest)

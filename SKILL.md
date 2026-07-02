@@ -54,8 +54,15 @@ HTMLレポートは各findingに**対応ステータス**と**コメント**を�
 2. **証跡を集める** — Artifact reviewなら該当ファイルを読む。live assessmentなら `scripts/collect_evidence.py`(まず `--dry-run`)または `references/evidence-commands.md` の読み取り専用コマンドを使う。**Resource Directory全体を評価するなら `--rd-assess-members`**(管理/委任アカウントの読み取り認証で全メンバーをAssumeRoleし `raw/accounts/<uid>/` に横断収集)。各findingには `account` を付ける。失敗したAPIは「権限不足」「サービス未有効」「region違い」「partition違い」「CLI未対応」を分けて記録する。
 3. **あるべき設定を固定する** — 優先順位は、ユーザー/組織の明示要件・規制(等保2.0/PCI/ISO等)→ 既存IaC/設計 → Alibaba Cloud公式仕様 → Alibaba Cloud Well-Architected / CIS / セキュリティベストプラクティス → 運用成熟度。未確定ならfindingではなく `Assumption` か `EVIDENCE-*` にし、`Confidence` を下げる。
 4. **構造を描く** — RAM(root/ユーザー/AK/MFA/policy)、Resource Directory(folder/Control Policy/委任管理)、ネットワーク(VPC/安全组/EIP/LB)、データ(OSS/RDS/Redis/KMS)、監査(ActionTrail/SLS/Cloud Config)、検知(Security Center)。
-5. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。**複数の弱点が連鎖する経路は `references/attack-paths.md`(複合リスク/toxic combination)で評価し、`relatedTo` で繋いで連鎖severityに引き上げる。**
-6. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を生成する。**マルチアカウントでは、各findingに `account` を付け、`evidence/accounts-index.json`(コレクタ出力)の `reportCoverageHint` から `coverage` ブロックを埋める**(未評価アカウントを先頭バナーに出して部分スキャンを完全と誤認させない)。その後:
+5. **自動トリアージを先に走らせる** — 収集済み証跡に対し **必ず最初に** `scripts/triage_findings.py` を実行する(完全オフライン・読み取り専用。証跡ディレクトリのファイルしか読まない):
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/scripts/triage_findings.py" ./alicloud-evidence-YYYYMMDD -o findings.json
+   ```
+
+   これが「本当にやばいリスク」を決定論的に `findings.json` へ出力する。単なるルール一致ではなく**到達可能性でseverityを補正する**: 安全组 `0.0.0.0/0` は、アタッチ先インスタンスの公網IP/EIP保有で昇格(公網到達=Critical)/降格し、ECSインベントリ未取得のときは降格せず基準を維持(fail closed)。RDS/Redisの `0.0.0.0/0` ホワイトリストはエンドポイント種別(Internet=Critical / Intranet=High)と Redis免密(`VpcAuthMode=Close`)で補正。あわせて OSS public ACL/匿名policy、root AccessKey / root MFA未設定、`AdministratorAccess`×MFAなし + 長期AK(AP-3)、公開カスタムイメージ(AP-7)、ActionTrail欠落、Control Policy未有効、TDE無効、そして coverageGaps由来の `EVIDENCE-*`(未取得を「問題なし」にしない)を出力する。CIゲート化するなら `--fail-on critical|high`(該当があれば終了コード2)。**自動トリアージの結果は起点であって完成ではない**: 到達性・意図・機微度を証跡で確認して severity を確定し、取りこぼし領域(下の「評価で特に見る論点」)を人手で補完する。自動生成findingを消すときは理由を明記する。
+6. **差分を評価する** — `references/assessment-model.md`(全観点)、`references/external-exposure.md`(外部公開、最優先)、`references/cost-optimization.md`(コスト)を読む。findingの粒度・severity・confidenceは `references/finding-taxonomy.md` に合わせる。**複数の弱点が連鎖する経路は `references/attack-paths.md`(複合リスク/toxic combination)で評価し、`relatedTo` で繋いで連鎖severityに引き上げる。**
+7. **報告する(HTML)** — `references/report-template.md` のナラティブを作りつつ、`references/findings-schema.md` に従って `findings.json` を仕上げる(トリアージ出力に人手評価分を追記・修正)。**マルチアカウントでは、各findingに `account` を付け、`evidence/accounts-index.json`(コレクタ出力)の `reportCoverageHint` から `coverage` ブロックを埋める**(未評価アカウントを先頭バナーに出して部分スキャンを完全と誤認させない。トリアージは自動で埋める)。その後:
 
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/render_report.py" findings.json -o alibaba-cloud-assessment-YYYYMMDD.html
@@ -101,6 +108,13 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
 python3 "${CLAUDE_SKILL_DIR}/scripts/collect_evidence.py" \
   --profile <mgmt-readonly-profile> --partition international --all-regions \
   --rd-assess-members --assume-role-name <readonly-role> --out ./alicloud-evidence-YYYYMMDD
+```
+
+`triage_findings.py` は収集済み証跡ディレクトリだけを入力に、危険パターンを決定論的に `findings.json` へ抽出する(ネットワーク・クラウドAPIには一切触れない。承認不要のオフライン処理):
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/triage_findings.py" ./alicloud-evidence-YYYYMMDD -o findings.json
+python3 "${CLAUDE_SKILL_DIR}/scripts/render_report.py" findings.json -o report.html
 ```
 
 `collect_evidence.py` は読み取り専用verb(`Describe*`/`List*`/`Get*`/`Query*`/`Head*`)以外を拒否する。リスト系は3方式(PageNumber/Marker/NextToken)を自動でページングし全件マージする。大規模環境では `--include-rd-members` / `--include-oss-acl` / `--max-pages` / `--max-*` を、region未指定で全regionを見るなら `--all-regions` を使う。

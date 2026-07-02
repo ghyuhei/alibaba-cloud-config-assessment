@@ -278,6 +278,8 @@ class Triage:
         self.fb = FindingBuilder()
         self.multi_account = bool(self.ev.manifest.get("multiAccount"))
         self.partition = partition or self.ev.manifest.get("partition")
+        # Memoized ECS-inventory correlation, keyed by (scope, region).
+        self._inst_cache: dict[tuple[str, str], tuple[dict[str, list[dict[str, Any]]], bool]] = {}
 
     def _account(self, scope: str, account_label: str) -> str | None:
         """The `account` field for a finding — only meaningful multi-account."""
@@ -413,10 +415,21 @@ class Triage:
         (DescribeInstances silently returns [] to unauthorized identities).
         When the inventory is NOT known, callers must fail closed: keep the
         rule-based severity instead of downgrading to "unattached".
+
+        Results are memoized per (scope, region): the correlation is consulted by
+        both the SG detector and the public-IP inventory.
         """
+        cache_key = (scope, region)
+        if cache_key in self._inst_cache:
+            return self._inst_cache[cache_key]
         rec = self.ev.record(scope, f"ecs/instances/{region}")
-        if not isinstance(rec, dict) or rec.get("ok") is not True:
-            return {}, False
+        # A single-page read carries ok=True; a multi-page run is written as an
+        # aggregate (aggregated=True) with no ok field. Accept either, else the
+        # correlation would silently never fire on any large (paginated) estate.
+        if not isinstance(rec, dict) or not (rec.get("ok") is True or rec.get("aggregated") is True):
+            result: tuple[dict[str, list[dict[str, Any]]], bool] = ({}, False)
+            self._inst_cache[cache_key] = result
+            return result
         instances = _as_list(_dig(rec.get("data"), "Instances", "Instance"))
         if not instances:
             probe = self.ev.record(scope, f"ecs/instances-permission-probe/{region}")
@@ -436,6 +449,7 @@ class Triage:
             for sg in _as_list(_dig(inst, "SecurityGroupIds", "SecurityGroupId")):
                 if isinstance(sg, str) and sg:
                     by_sg.setdefault(sg, []).append(entry)
+        self._inst_cache[cache_key] = (by_sg, True)
         return by_sg, True
 
     def detect_security_groups(self, scope: str, account_label: str) -> None:
@@ -940,6 +954,69 @@ class Triage:
                 confidence="High", externalExposure=True, tags=["public-ip", "inventory"],
             )
 
+    def detect_unencrypted_disks(self, scope: str, account_label: str) -> None:
+        """Data-at-rest: cloud disks with Encrypted=false. Aggregated per scope so
+        a large estate yields one actionable finding, not hundreds."""
+        account = self._account(scope, account_label)
+        unencrypted: list[str] = []
+        regions_hit: set[str] = set()
+        for region in self.ev.regions:
+            for disk in _as_list(_dig(self.ev.data(scope, f"ecs/disks/{region}"), "Disks", "Disk")):
+                if isinstance(disk, dict) and _truthy_flag(disk.get("Encrypted")) is False:
+                    unencrypted.append(str(disk.get("DiskId") or "?"))
+                    regions_hit.add(region)
+        if not unencrypted:
+            return
+        example = ", ".join(unencrypted[:5]) + ("…" if len(unencrypted) > 5 else "")
+        self.fb.add(
+            "DATA", severity="Medium", pillar="security", domain="data",
+            account=account, findingType="disk-unencrypted",
+            title=f"暗号化されていないクラウドディスク {len(unencrypted)} 本",
+            scope=f"{account_label} / {', '.join(sorted(regions_hit))}",
+            evidence=f"raw/{scope + '/' if scope else ''}ecs/disks/<region>.json → Encrypted=false (例: {example})",
+            current=f"{len(unencrypted)} 本のディスクが Encrypted=false(保管時暗号化なし)",
+            expected="機微データを扱うディスクは作成時にKMS暗号化を有効化",
+            gap="保管時暗号化がなく、規制/監査要件(等保/PCI/ISO)に不足する場合がある",
+            risk="ストレージ層の窃取・スナップショット共有・不正アクセス時にデータが平文で読める",
+            remediation="新規ディスクは暗号化して作成。既存は暗号化スナップショット→新ディスクで移行(直接切替不可)。"
+                        "デフォルト暗号化ポリシーの適用も検討。",
+            validation="DescribeDisks で対象ディスクが Encrypted=true",
+            confidence="High", externalExposure=False, tags=["disk", "encryption-at-rest"],
+        )
+
+    def detect_rd_governance(self) -> None:
+        """Resource Directory governance (management scope): if RD is enabled but
+        no delegated administrator exists, audit/security work runs from the
+        management account itself — the highest-blast-radius principal (AP-8)."""
+        rd_rec = self.ev.record("", "resourcedirectory/get")
+        if not (isinstance(rd_rec, dict) and rd_rec.get("ok") is True):
+            return
+        rd = rd_rec.get("data")
+        # RD is present only when we actually got a directory id back.
+        rd_id = _find_first(rd, re.compile(r"ResourceDirectoryId", re.IGNORECASE))
+        if not rd_id:
+            return
+        deleg_rec = self.ev.record("", "resourcedirectory/delegated-admins")
+        if not (isinstance(deleg_rec, dict) and deleg_rec.get("ok") is True):
+            return  # couldn't read it -> coverage gap territory, not a clean pass
+        admins = _as_list(_dig(deleg_rec.get("data"), "Accounts", "Account"))
+        if not admins:
+            self.fb.add(
+                "RD", severity="Medium", pillar="security", domain="rd",
+                findingType="no-delegated-admin",
+                title="委任管理(delegated admin)アカウントが未設定",
+                scope="Resource Directory 全体",
+                evidence="raw/resourcedirectory/delegated-admins.json → Accounts 空",
+                current="監査/セキュリティ系サービスの委任管理アカウントが無い",
+                expected="監査・セキュリティ・Config等を専用アカウントへ委任し、管理アカウント常用を避ける",
+                gap="統制運用が管理アカウント依存になっている",
+                risk="管理アカウント侵害がRD全体に波及(AP-8)。最上位権限の露出面が拡大",
+                remediation="Security/Audit 用アカウントを作り、ActionTrail/Config/Security Center等を委任管理に。",
+                validation="ListDelegatedAdministrators に監査/セキュリティアカウントが登録済み",
+                confidence="Medium",  # 委任は任意運用。組織方針次第で受容もあり得る
+                externalExposure=False, tags=["resource-directory", "delegated-admin"],
+            )
+
     def detect_advisories(self) -> None:
         advisories = [a for a in _as_list(self.ev.manifest.get("advisories")) if isinstance(a, str)]
         root_run = [a for a in advisories if "ROOT" in a.upper()]
@@ -1163,6 +1240,7 @@ class Triage:
             self.detect_security_groups(scope, account_label)
             self.detect_public_databases(scope, account_label)
             self.detect_rds_tde(scope, account_label)
+            self.detect_unencrypted_disks(scope, account_label)
             self.detect_internet_lbs(scope, account_label)
             self.detect_public_images(scope, account_label)
             self.detect_public_ip_inventory(scope, account_label)
@@ -1172,6 +1250,7 @@ class Triage:
             self.detect_security_preference(scope, account_label)
             self.detect_actiontrail(scope, account_label)
         self.detect_control_policy()
+        self.detect_rd_governance()
         self.detect_advisories()
         self.detect_coverage_gaps()
         self.detect_cost()

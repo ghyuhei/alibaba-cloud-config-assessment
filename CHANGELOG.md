@@ -38,9 +38,15 @@
   - 弱いパスワードポリシー(Medium)、コンソールMFA未強制(Medium)。
   - `--include-ram-user-detail` 未収集なら Info の `EVIDENCE-*` で「AP-3未評価」を明示。
 - その他: 公開カスタムイメージ `IsPublic=true`(High、AP-7)、RDS TDE無効(Medium)、
+  **暗号化なしクラウドディスク `Encrypted=false`(Medium、scope単位で集約)**、
   有効 ActionTrail 不在(High)、組織trail不在(High)、Control Policy 未有効(High)、
+  **RD有効かつ委任管理不在(Medium、AP-8: 管理アカウント常用)**、
   internet向けLB(Low、観測)、公網IP保有インスタンス数(Info、露出面インベントリ)、
   root実行advisory(Medium)。
+- **到達性補正が大規模(ページング)環境でも効くよう修正**: 複数ページのECS
+  インベントリは `aggregated=true`(`ok` フィールドなし)で保存されるため、その
+  形も受理する(修正前は大規模環境で安全组の到達性補正が無言で発火しなかった)。
+  `(scope, region)` 単位でECSインベントリ相関をメモ化。
 - **coverageGaps → `EVIDENCE-*` findings**(権限不足・打ち切り・region未指定は
   High/Medium)。未取得を「問題なし」と読み替えない設計をレポートまで貫通。
 - cost-candidates → `COST-*`(金額は断定せずBSS裏取りを明記)。

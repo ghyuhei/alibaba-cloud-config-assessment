@@ -1131,6 +1131,15 @@ def _triage_fixture(root: pathlib.Path) -> None:
     rpc("ecs/images/ap-southeast-1", {"Images": {"Image": [
         {"ImageId": "m-pub", "ImageName": "golden-app", "IsPublic": True},
         {"ImageId": "m-priv", "ImageName": "internal", "IsPublic": False}]}})
+    # Disks: two unencrypted (Medium, aggregated), one encrypted (clean).
+    rpc("ecs/disks/ap-southeast-1", {"Disks": {"Disk": [
+        {"DiskId": "d-1", "Encrypted": False}, {"DiskId": "d-2", "Encrypted": False},
+        {"DiskId": "d-enc", "Encrypted": True}]}})
+    # Resource Directory enabled but NO delegated administrator (Medium).
+    rpc("resourcedirectory/get", {"ResourceDirectory": {
+        "ResourceDirectoryId": "rd-abc", "MasterAccountId": "1234567890123456",
+        "RootFolderId": "r-1"}})
+    rpc("resourcedirectory/delegated-admins", {"Accounts": {"Account": []}})
     # Databases: RDS open whitelist (Internet endpoint) + TDE disabled; RDS open
     # whitelist but intranet-only endpoint (-> High); safe RDS (clean);
     # Redis open + password-free (免密); Redis password-free but scoped whitelist.
@@ -1272,6 +1281,12 @@ def test_triage() -> None:
     check("triage: public custom image -> High, private image clean",
           sev("custom-image-public") == ["High"]
           and not any("m-priv" in f["title"] for f in by_type["custom-image-public"]))
+    check("triage: unencrypted disks aggregated -> one Medium (encrypted excluded)",
+          sev("disk-unencrypted") == ["Medium"]
+          and any("2 本" in f["title"] and "d-enc" not in f.get("evidence", "")
+                  for f in by_type["disk-unencrypted"]))
+    check("triage: RD enabled + no delegated admin -> Medium",
+          sev("no-delegated-admin") == ["Medium"])
     check("triage: run-as-root advisory -> Medium finding",
           sev("assessment-run-as-root") == ["Medium"])
     check("triage: public-IP inventory Info present",
@@ -1320,6 +1335,30 @@ def test_triage() -> None:
     check("triage: output passes render_report strict validation (0 warnings)", warnings == [])
     check("triage: topRisks lead with Critical exposure",
           doc["summary"]["topRisks"][0] == findings[0]["title"])
+
+    # Regression: a MULTI-PAGE ECS inventory is written as an aggregate record
+    # (aggregated=True, no `ok` field). Reachability correlation must still fire
+    # off it, otherwise every large (paginated) estate silently loses escalation.
+    agg_root = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-agg-"))
+    (agg_root / "raw").mkdir(parents=True)
+    (agg_root / "manifest.json").write_text(json.dumps({
+        "regions": ["ap-southeast-1"], "assessedAccountId": "1234567890123456"}), encoding="utf-8")
+    (agg_root / "raw/ecs/sg-attribute/ap-southeast-1").mkdir(parents=True)
+    (agg_root / "raw/ecs/sg-attribute/ap-southeast-1/sg-x.json").write_text(json.dumps({
+        "ok": True, "data": {"Permissions": {"Permission": [
+            {"Direction": "ingress", "Policy": "Accept", "IpProtocol": "TCP",
+             "PortRange": "22/22", "SourceCidrIp": "0.0.0.0/0"}]}}}), encoding="utf-8")
+    (agg_root / "raw/ecs/instances").mkdir(parents=True)
+    # Aggregate shape written by collect_evidence._collect_list when pages > 1.
+    (agg_root / "raw/ecs/instances/ap-southeast-1.json").write_text(json.dumps({
+        "aggregated": True, "pages": 3, "coverageComplete": True,
+        "data": {"Instances": {"Instance": [
+            {"InstanceId": "i-agg", "PublicIpAddress": {"IpAddress": ["47.0.0.9"]},
+             "SecurityGroupIds": {"SecurityGroupId": ["sg-x"]}}]}}}), encoding="utf-8")
+    agg_doc = tf.build_findings(agg_root)
+    check("triage: reachability fires on paginated aggregate inventory (no `ok` field)",
+          any(f.get("findingType") == "sg-open-ingress" and f["severity"] == "Critical"
+              for f in agg_doc["findings"]))
 
     # An empty evidence dir must not fabricate findings or crash.
     empty = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-empty-"))

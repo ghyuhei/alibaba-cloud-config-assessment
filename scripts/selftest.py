@@ -1393,6 +1393,49 @@ def test_triage() -> None:
         rc_clean = tf.main([str(empty2), "-o", str(cli_dir / "empty.json"), "--fail-on", "high"])
     check("triage: --fail-on high exits 0 when nothing found", rc_clean == 0)
 
+    # ActionTrail delivery integrity (Round A): a trail delivering to a bucket
+    # that is itself public = the audit log is world-readable (Critical toxic
+    # combo, cross-linked). And a trail not covering all regions -> Medium.
+    at = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-at-"))
+    (at / "raw/oss/stat").mkdir(parents=True)
+    (at / "raw/actiontrail/trails").mkdir(parents=True)
+    (at / "manifest.json").write_text(json.dumps({
+        "regions": ["ap-southeast-1"], "assessedAccountId": "1234567890123456"}), encoding="utf-8")
+    (at / "raw/oss/stat/audit-logs.json").write_text(json.dumps({
+        "ok": True, "stdout": "Bucket: audit-logs\nACL: public-read\n"}), encoding="utf-8")
+    (at / "raw/actiontrail/trails/ap-southeast-1.json").write_text(json.dumps({
+        "ok": True, "data": {"TrailList": [
+            {"Name": "org-trail", "Status": "Enable", "TrailRegion": "cn-hangzhou",
+             "OssBucketName": "audit-logs"}]}}), encoding="utf-8")
+    at_doc = tf.build_findings(at)
+    at_types = {f.get("findingType"): f for f in at_doc["findings"]}
+    check("triage: audit log delivered to public bucket -> Critical toxic combo",
+          at_types.get("audit-log-bucket-public", {}).get("severity") == "Critical")
+    check("triage: audit-log-bucket-public cross-linked to the OSS finding",
+          bool(at_types.get("audit-log-bucket-public", {}).get("relatedTo"))
+          and at_types["oss-public-read"]["id"]
+          in at_types["audit-log-bucket-public"].get("relatedTo", []))
+    check("triage: trail not TrailRegion=All -> Medium coverage finding",
+          at_types.get("actiontrail-not-all-region", {}).get("severity") == "Medium")
+
+    # Same trail but bucket is private and TrailRegion=All -> no audit findings.
+    at2 = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-at2-"))
+    (at2 / "raw/oss/stat").mkdir(parents=True)
+    (at2 / "raw/actiontrail/trails").mkdir(parents=True)
+    (at2 / "manifest.json").write_text(json.dumps({
+        "regions": ["ap-southeast-1"], "assessedAccountId": "1"}), encoding="utf-8")
+    (at2 / "raw/oss/stat/audit-logs.json").write_text(json.dumps({
+        "ok": True, "stdout": "Bucket: audit-logs\nACL: private\n"}), encoding="utf-8")
+    (at2 / "raw/actiontrail/trails/ap-southeast-1.json").write_text(json.dumps({
+        "ok": True, "data": {"TrailList": [
+            {"Name": "t", "Status": "Enable", "TrailRegion": "All",
+             "OssBucketName": "audit-logs"}]}}), encoding="utf-8")
+    at2_types = {f.get("findingType") for f in tf.build_findings(at2)["findings"]}
+    check("triage: private audit bucket + all-region trail -> no audit finding",
+          "audit-log-bucket-public" not in at2_types
+          and "actiontrail-not-all-region" not in at2_types
+          and "actiontrail-missing" not in at2_types)
+
 
 def main() -> int:
     print("== render_report ==")

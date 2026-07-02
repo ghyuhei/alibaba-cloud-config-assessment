@@ -3,6 +3,16 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [Unreleased] - トリアージ強化ラウンド(改善→Push反復)
+
+### Added
+- **監査ログ配信先の公開 = Critical toxic combination**: 有効な ActionTrail が
+  配信する OSS バケットが、detect_oss で公開判定されたバケットと一致する場合、
+  「監査ログが第三者に読める(public-read-writeなら消去・改ざんも可)」を Critical で
+  検出し、該当 OSS finding と相互リンク(AP-5の最悪形)。侵入者が自分のログを消せる。
+- **ActionTrail 全リージョン非対応**(`TrailRegion≠All`、フィールドが存在する場合のみ)を
+  Medium で検出(未監査regionを攻撃者が選ぶ穴)。フィールド不在の古い応答では発火しない。
+
 ## [1.7.0] - 2026-07-03
 
 ### Added - 決定論的トリアージエンジン `scripts/triage_findings.py`

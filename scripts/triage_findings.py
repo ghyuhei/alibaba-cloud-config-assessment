@@ -280,6 +280,17 @@ class Triage:
         self.partition = partition or self.ev.manifest.get("partition")
         # Memoized ECS-inventory correlation, keyed by (scope, region).
         self._inst_cache: dict[tuple[str, str], tuple[dict[str, list[dict[str, Any]]], bool]] = {}
+        # Effectively-public OSS buckets per account_label -> {bucket: finding_id},
+        # so a downstream detector (e.g. audit log delivered to a public bucket)
+        # can build a cross-referenced toxic-combination finding.
+        self._public_buckets: dict[str, dict[str, str]] = {}
+
+    def _link(self, id_a: str, id_b: str) -> None:
+        """Bidirectionally cross-link two findings by id (attack-path chain)."""
+        for fid, other in ((id_a, id_b), (id_b, id_a)):
+            for f in self.fb.findings:
+                if f["id"] == fid and other not in f.setdefault("relatedTo", []):
+                    f["relatedTo"].append(other)
 
     def _account(self, scope: str, account_label: str) -> str | None:
         """The `account` field for a finding — only meaningful multi-account."""
@@ -303,7 +314,7 @@ class Triage:
                 # a public ACL, so the bucket is not currently reachable — a latent
                 # misconfig (High), not live anonymous write (Critical).
                 sev = "High" if bpa_on else "Critical"
-                self.fb.add(
+                fid = self.fb.add(
                     "EXPOSURE", severity=sev, pillar="security", domain="external-exposure",
                     account=account, findingType="oss-public-write",
                     title=f"OSSバケットACLが匿名書き込み可 (public-read-write){'・BPAで現在遮断' if bpa_on else ''}: {bucket}",
@@ -322,9 +333,11 @@ class Triage:
                     references=[{"label": "OSS Block Public Access",
                                  "url": "https://www.alibabacloud.com/help/en/oss/user-guide/block-public-access"}],
                 )
+                if not bpa_on:
+                    self._public_buckets.setdefault(account_label, {})[bucket] = fid
             elif acl == "public-read":
                 sev = "Medium" if bpa_on else "High"
-                self.fb.add(
+                fid = self.fb.add(
                     "EXPOSURE", severity=sev, pillar="security", domain="external-exposure",
                     account=account, findingType="oss-public-read",
                     title=f"OSSバケットACLが匿名読み取り可 (public-read){'・BPAで現在遮断' if bpa_on else ''}: {bucket}",
@@ -341,6 +354,8 @@ class Triage:
                     validation="ossutil stat が ACL=private、または公開が意図的で最小化されている",
                     confidence="High", externalExposure=True, tags=["oss", "public-read"],
                 )
+                if not bpa_on:
+                    self._public_buckets.setdefault(account_label, {})[bucket] = fid
             self._detect_oss_policy(scope, account_label, account, bucket)
 
     def _detect_oss_policy(self, scope: str, account_label: str, account: str | None, bucket: str) -> None:
@@ -1080,7 +1095,8 @@ class Triage:
                 validation="DescribeTrails に Status=Enable のtrailがあり、配信先が保護されている",
                 confidence="High", externalExposure=False, tags=["actiontrail", "audit"],
             )
-        elif self.multi_account and not any(_truthy_flag(t.get("IsOrganizationTrail")) for t in active):
+            return
+        if self.multi_account and not any(_truthy_flag(t.get("IsOrganizationTrail")) for t in active):
             self.fb.add(
                 "AUDIT", severity="High", pillar="security", domain="audit",
                 account=account, findingType="actiontrail-not-org",
@@ -1094,6 +1110,52 @@ class Triage:
                 remediation="組織trailを作成し配信先を保護(暗号化・改変防止)。",
                 validation="DescribeTrails に IsOrganizationTrail=true の有効trailがある",
                 confidence="Medium", externalExposure=False, tags=["actiontrail", "organization"],
+            )
+
+        # Toxic combination: an active trail delivering to an OSS bucket that is
+        # itself effectively public means the AUDIT LOG is world-readable (and,
+        # if public-read-write, tamperable) — the log meant to catch an intrusion
+        # can be read and erased by the intruder. Cross-referenced with detect_oss.
+        public = self._public_buckets.get(account_label, {})
+        for trail in active:
+            bucket = trail.get("OssBucketName")
+            if isinstance(bucket, str) and bucket in public:
+                audit_fid = self.fb.add(
+                    "AUDIT", severity="Critical", pillar="security", domain="audit",
+                    account=account, findingType="audit-log-bucket-public",
+                    title=f"ActionTrail の配信先OSSバケットが公開: {bucket}",
+                    scope=f"{account_label} / trail={trail.get('Name', '?')} → oss://{bucket}",
+                    evidence=f"DescribeTrails.OssBucketName={bucket} かつ当該バケットが公開ACL(EXPOSURE参照)",
+                    current="監査ログの配信先OSSバケットが匿名アクセス可能",
+                    expected="監査ログバケットは非公開・暗号化・改変防止(WORM/バージョニング)必須",
+                    gap="監査証跡そのものが第三者に読める(public-read-write なら消去・改ざんも可)",
+                    risk="侵入者が自分の操作ログを読み・消せる。インシデント調査の根拠が失われる(AP-5の最悪形)",
+                    priorityReason="監査の最後の砦が公開。他のどの是正よりも先にバケットを閉じる。",
+                    remediation="配信先バケットを即 private 化+Block Public Access、SSE、バージョニング/WORMで改変防止。",
+                    validation="配信先バケットが非公開かつ改変防止設定",
+                    confidence="High", externalExposure=True, tags=["actiontrail", "oss", "audit-integrity"],
+                )
+                self._link(audit_fid, public[bucket])
+
+        # Regional blind spots: an active trail exists but none covers all regions
+        # (TrailRegion=All). Only fire when the field is actually present, so an
+        # older API response that omits it never yields a false positive.
+        have_region_field = any("TrailRegion" in t for t in active)
+        covers_all = any(str(t.get("TrailRegion", "")).strip().lower() == "all" for t in active)
+        if have_region_field and not covers_all:
+            self.fb.add(
+                "AUDIT", severity="Medium", pillar="security", domain="audit",
+                account=account, findingType="actiontrail-not-all-region",
+                title="ActionTrail が全リージョンを対象にしていない",
+                scope=f"{account_label}",
+                evidence=f"raw/{scope + '/' if scope else ''}actiontrail/trails/{regions[0]}.json → TrailRegion≠All",
+                current="有効trailはあるが、どれも TrailRegion=All ではない",
+                expected="全リージョン+グローバルイベントを捕捉する trail を1つ以上",
+                gap="対象外リージョンでのAPI操作が監査されない(攻撃者は未監査regionを選ぶ)",
+                risk="未監査リージョンでのリソース作成・持ち出しが記録されない",
+                remediation="TrailRegion=All の trail を構成(または全regionをカバー)。",
+                validation="DescribeTrails に TrailRegion=All の有効trailがある",
+                confidence="Medium", externalExposure=False, tags=["actiontrail", "coverage"],
             )
 
     def detect_control_policy(self) -> None:

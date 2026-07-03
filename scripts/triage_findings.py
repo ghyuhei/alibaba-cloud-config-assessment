@@ -1150,26 +1150,47 @@ class Triage:
         """AP-7: a published custom image hands credentials/source baked into it
         to any Alibaba Cloud user."""
         account = self._account(scope, account_label)
+        shared: list[str] = []
         for region in self.ev.regions:
             for img in _as_list(_dig(self.ev.data(scope, f"ecs/images/{region}"), "Images", "Image")):
-                if not (isinstance(img, dict) and _truthy_flag(img.get("IsPublic"))):
+                if not isinstance(img, dict):
                     continue
                 image_id = str(img.get("ImageId") or "?")
-                self.fb.add(
-                    "EXPOSURE", severity="High", pillar="security", domain="external-exposure",
-                    account=account, findingType="custom-image-public",
-                    title=f"自定义镜像(カスタムイメージ)が公開設定: {image_id} ({region})",
-                    scope=f"{account_label} / {image_id} ({region})"
-                          + (f" [{img.get('ImageName')}]" if img.get("ImageName") else ""),
-                    evidence=f"raw/{scope + '/' if scope else ''}ecs/images/{region}.json → IsPublic=true",
-                    current="自己所有のカスタムイメージが IsPublic=true(誰でも起動可能)",
-                    expected="イメージ共有は必要アカウント限定。public公開は原則禁止",
-                    gap="イメージ内容(設定・資格情報・ソース・データ)が第三者に渡る",
-                    risk="イメージに焼き込まれたAK/秘密鍵/ソースの流出 → AP-3/AP-7で全面侵害に接続",
-                    remediation="公開を解除し共有先を限定。イメージ内の資格情報を洗い出してローテーション。",
-                    validation="DescribeImages で IsPublic=false、DescribeImageSharePermission で共有先最小",
-                    confidence="High", externalExposure=True, tags=["image", "public-share"],
-                )
+                if _truthy_flag(img.get("IsPublic")):
+                    self.fb.add(
+                        "EXPOSURE", severity="High", pillar="security", domain="external-exposure",
+                        account=account, findingType="custom-image-public",
+                        title=f"自定义镜像(カスタムイメージ)が公開設定: {image_id} ({region})",
+                        scope=f"{account_label} / {image_id} ({region})"
+                              + (f" [{img.get('ImageName')}]" if img.get("ImageName") else ""),
+                        evidence=f"raw/{scope + '/' if scope else ''}ecs/images/{region}.json → IsPublic=true",
+                        current="自己所有のカスタムイメージが IsPublic=true(誰でも起動可能)",
+                        expected="イメージ共有は必要アカウント限定。public公開は原則禁止",
+                        gap="イメージ内容(設定・資格情報・ソース・データ)が第三者に渡る",
+                        risk="イメージに焼き込まれたAK/秘密鍵/ソースの流出 → AP-3/AP-7で全面侵害に接続",
+                        remediation="公開を解除し共有先を限定。イメージ内の資格情報を洗い出してローテーション。",
+                        validation="DescribeImages で IsPublic=false、DescribeImageSharePermission で共有先最小",
+                        confidence="High", externalExposure=True, tags=["image", "public-share"],
+                    )
+                elif _truthy_flag(img.get("IsSelfShared")):
+                    shared.append(f"{image_id} ({region})")
+        if shared:
+            # Narrower than public: shared to specific external accounts (still
+            # leaks baked-in credentials/source to a third party — AP-7).
+            self.fb.add(
+                "EXPOSURE", severity="Medium", pillar="security", domain="external-exposure",
+                account=account, findingType="custom-image-shared",
+                title=f"カスタムイメージが他アカウントへ共有 {len(shared)} 件",
+                scope=f"{account_label} / {', '.join(shared[:5])}{'…' if len(shared) > 5 else ''}",
+                evidence=f"raw/{scope + '/' if scope else ''}ecs/images/<region>.json → IsSelfShared=true",
+                current=f"{len(shared)} 件のカスタムイメージが他アカウントに共有されている",
+                expected="共有先は意図したアカウントのみ。不要な共有は解除",
+                gap="イメージ内容が共有先アカウントに渡る",
+                risk="共有先が信頼できない/侵害されると、イメージ内のAK/ソース/データが流出(AP-7)",
+                remediation="DescribeImageSharePermission で共有先を確認し、不要なら ModifyImageSharePermission で解除。",
+                validation="共有先が意図したアカウントのみ",
+                confidence="High", externalExposure=True, tags=["image", "cross-account-share"],
+            )
 
     def detect_password_policy(self, scope: str, account_label: str) -> None:
         account = self._account(scope, account_label)
@@ -1530,6 +1551,26 @@ class Triage:
         # Regional blind spots: an active trail exists but none covers all regions
         # (TrailRegion=All). Only fire when the field is actually present, so an
         # older API response that omits it never yields a false positive.
+        # Event coverage: a trail logging only Write (or only Read) events misses
+        # half the audit surface. EventRW=All is the complete setting.
+        have_rw_field = any("EventRW" in t for t in active)
+        covers_all_events = any(str(t.get("EventRW", "")).strip().lower() == "all" for t in active)
+        if have_rw_field and not covers_all_events:
+            self.fb.add(
+                "AUDIT", severity="Low", pillar="security", domain="audit",
+                account=account, findingType="actiontrail-partial-events",
+                title="ActionTrail が全イベント種別(Read/Write)を捕捉していない",
+                scope=f"{account_label}",
+                evidence=f"raw/{scope + '/' if scope else ''}actiontrail/trails/{regions[0]}.json → EventRW≠All",
+                current="有効trailはあるが、どれも EventRW=All ではない(Write または Read のみ)",
+                expected="監査trailは Read+Write 双方(EventRW=All)を捕捉",
+                gap="読み取り操作(データ閲覧・探索)または書き込み操作の一方が記録されない",
+                risk="偵察・データ閲覧(Read)や変更(Write)の一方が監査から漏れる",
+                remediation="trail の EventRW を All に設定。",
+                validation="DescribeTrails に EventRW=All の有効trailがある",
+                confidence="Medium", externalExposure=False, tags=["actiontrail", "event-coverage"],
+            )
+
         have_region_field = any("TrailRegion" in t for t in active)
         covers_all = any(str(t.get("TrailRegion", "")).strip().lower() == "all" for t in active)
         if have_region_field and not covers_all:

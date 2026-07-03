@@ -36,7 +36,12 @@
 
 ## [Unreleased] - トリアージ強化ラウンド(改善→Push反復)
 
-### Added
+### Added (収集済み証跡の追加活用)
+- **カスタムイメージの他アカウント共有**(`IsSelfShared=true`)を EXPOSURE Medium で検出
+  (public=High より狭いが、焼き込まれた資格情報/ソースが共有先に渡る=AP-7)。
+- **ActionTrail の部分イベント捕捉**(`EventRW≠All`、フィールドが存在する場合のみ)を
+  AUDIT Low で検出(Read または Write の一方が監査から漏れる)。
+
 - **監査ログ配信先の公開 = Critical toxic combination**: 有効な ActionTrail が
   配信する OSS バケットが、detect_oss で公開判定されたバケットと一致する場合、
   「監査ログが第三者に読める(public-read-writeなら消去・改ざんも可)」を Critical で

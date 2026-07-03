@@ -1168,9 +1168,10 @@ def _triage_fixture(root: pathlib.Path) -> None:
          "PublicIpAddress": {"IpAddress": []},
          "SecurityGroupIds": {"SecurityGroupId": ["sg-allports"]}},
     ]}})
-    # Custom images: one public (High), one private (clean).
+    # Custom images: public (High), cross-account shared (Medium), private (clean).
     rpc("ecs/images/ap-southeast-1", {"Images": {"Image": [
         {"ImageId": "m-pub", "ImageName": "golden-app", "IsPublic": True},
+        {"ImageId": "m-shared", "ImageName": "partner", "IsPublic": False, "IsSelfShared": True},
         {"ImageId": "m-priv", "ImageName": "internal", "IsPublic": False}]}})
     # Load balancers: one internet-facing (Low; feeds AP-2 link), one intranet.
     rpc("slb/load-balancers/ap-southeast-1", {"LoadBalancers": {"LoadBalancer": [
@@ -1397,6 +1398,9 @@ def test_triage() -> None:
     check("triage: public custom image -> High, private image clean",
           sev("custom-image-public") == ["High"]
           and not any("m-priv" in f["title"] for f in by_type["custom-image-public"]))
+    check("triage: cross-account shared image -> Medium (private not flagged)",
+          sev("custom-image-shared") == ["Medium"]
+          and any("m-shared" in f.get("scope", "") for f in by_type["custom-image-shared"]))
     check("triage: unencrypted disks aggregated -> one Medium (encrypted excluded)",
           sev("disk-unencrypted") == ["Medium"]
           and any("2 本" in f["title"] and "d-enc" not in f.get("evidence", "")
@@ -1600,7 +1604,7 @@ def test_triage() -> None:
     (at / "raw/actiontrail/trails/ap-southeast-1.json").write_text(json.dumps({
         "ok": True, "data": {"TrailList": [
             {"Name": "org-trail", "Status": "Enable", "TrailRegion": "cn-hangzhou",
-             "OssBucketName": "audit-logs"}]}}), encoding="utf-8")
+             "EventRW": "Write", "OssBucketName": "audit-logs"}]}}), encoding="utf-8")
     at_doc = tf.build_findings(at)
     at_types = {f.get("findingType"): f for f in at_doc["findings"]}
     check("triage: audit log delivered to public bucket -> Critical toxic combo",
@@ -1611,6 +1615,8 @@ def test_triage() -> None:
           in at_types["audit-log-bucket-public"].get("relatedTo", []))
     check("triage: trail not TrailRegion=All -> Medium coverage finding",
           at_types.get("actiontrail-not-all-region", {}).get("severity") == "Medium")
+    check("triage: trail EventRW!=All -> Low partial-events finding",
+          at_types.get("actiontrail-partial-events", {}).get("severity") == "Low")
 
     # Same trail but bucket is private and TrailRegion=All -> no audit findings.
     at2 = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-at2-"))

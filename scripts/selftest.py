@@ -467,6 +467,19 @@ def test_collector() -> None:
           all(len(c["cmd"]) < 3 or c["cmd"][2].startswith(("Describe", "List", "Get", "Query", "Head")) for c in cmds))
     notes = " ".join(str(c.get("note", "")) for c in manifest["commands"])
     check("dry-run: per-CMK DescribeKey planned (KMS rotation/state)", "DescribeKey per CMK" in notes)
+    check("registry: ListRoles collected (trust for attack-path analysis)",
+          any(s["action"] == "ListRoles" for s in ce.ACCOUNT_GLOBAL_STEPS))
+    colr = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-role-"),
+                                       "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
+    colr.save("raw/ram/roles.json", {"data": {"Roles": {"Role": [
+        {"RoleName": "ok-role"}, {"RoleName": "-bad flag"}]}}})
+    seen_roles: list = []
+    colr.run_aliyun = lambda label, *a, **k: (seen_roles.append(label), {})[1]  # type: ignore[method-assign]
+    colr._expand_ram_roles()
+    check("collector: ListPoliciesForRole only for safe RoleNames",
+          seen_roles == ["ram/policies-for-role/ok-role"])
+    check("collector: unsafe RoleName -> coverage gap",
+          any(g.get("reason") == "invalid-role-name" for g in colr.coverage_gaps))
     errs = json.loads((pathlib.Path(tmp) / "errors.json").read_text())
     check("dry-run: no errors recorded", errs == [])
     # KMS key-metadata expansion is read-only and identifier-guarded.
@@ -1220,6 +1233,19 @@ def _triage_fixture(root: pathlib.Path) -> None:
     rpc("ram/access-keys/bob", {"AccessKeys": {"AccessKey": []}})
     rpc("ram/access-keys/carol", {"AccessKeys": {"AccessKey": [
         {"AccessKeyId": "LTAI-c", "Status": "Active", "CreateDate": "2021-06-15T00:00:00Z"}]}})
+    # RAM roles (CIEM / attack path). Trust doc is a JSON string, as the API returns.
+    def trust(principal):
+        return json.dumps({"Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole",
+                                          "Principal": principal}], "Version": "1"})
+    rpc("ram/roles", {"Roles": {"Role": [
+        {"RoleName": "r-anyone", "AssumeRolePolicyDocument": trust({"RAM": ["*"]})},
+        {"RoleName": "r-ecs-admin", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})},
+        {"RoleName": "r-ext", "AssumeRolePolicyDocument": trust({"RAM": ["acs:ram::9999888877776666:root"]})},
+        {"RoleName": "r-clean", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})}]}})
+    rpc("ram/policies-for-role/r-ecs-admin", {"Policies": {"Policy": [
+        {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-role/r-clean", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunOSSReadOnlyAccess", "PolicyType": "System"}]}})
     rpc("ram/password-policy", {"PasswordPolicy": {"MinimumPasswordLength": 6}})
     rpc("ram/security-preference", {"SecurityPreference": {
         "LoginProfilePreference": {"EnforceMFAForLogin": False}}})
@@ -1324,6 +1350,22 @@ def test_triage() -> None:
           and any("3 名" in f["title"] for f in by_type["unused-access-keys"]))
     check("triage: AP-3 admin-no-MFA <-> stale-AK cross-linked",
           by_type["admin-user-no-mfa"][0]["id"] in by_type["stale-access-keys"][0].get("relatedTo", []))
+    # CIEM / RAM role attack-path analysis (Round H).
+    check("triage: role trusting anyone(*) -> High (role-assumable-by-anyone)",
+          sev("role-assumable-by-anyone") == ["High"])
+    check("triage: ECS-assumable admin role -> escalated Critical via AP-1 + SG link",
+          sev("ecs-role-admin") == ["Critical"]
+          and any(f.get("relatedTo") and "AP-1" in f.get("risk", "")
+                  for f in by_type["ecs-role-admin"]))
+    check("triage: role trusting external account -> Medium",
+          sev("role-cross-account-trust") == ["Medium"])
+    check("triage: scoped ECS role (read-only) not flagged",
+          not any("r-clean" in f.get("scope", "") for f in findings))
+    check("triage: trust parser handles string vs dict + wildcard RAM",
+          tf.Triage._trust_principals(tf.Triage._parse_trust(
+              '{"Statement":[{"Effect":"Allow","Principal":"*"}]}'))["anonymous"]
+          and tf.Triage._trust_principals({"Statement": [{"Effect": "Allow",
+              "Principal": {"Service": ["ecs.aliyuncs.com"]}}]})["service"] == ["ecs.aliyuncs.com"])
     check("triage: weak password policy -> Medium", sev("weak-password-policy") == ["Medium"])
     check("triage: console MFA not enforced -> Medium", sev("console-mfa-not-enforced") == ["Medium"])
     check("triage: public custom image -> High, private image clean",

@@ -876,6 +876,133 @@ class Triage:
                 confidence="High", externalExposure=False, tags=["ram", "access-key", "unused"],
             )
 
+    def detect_ram_roles(self, scope: str, account_label: str) -> None:
+        """CIEM / attack-path (AP-1, AP-8): analyse RAM role TRUST (who can assume)
+        against role PRIVILEGE (what it grants). A role that anyone — or any ECS —
+        can assume into administrator is the classic 'public workload → permissive
+        role → account takeover' path. Trust comes from ListRoles
+        (AssumeRolePolicyDocument); privilege from ListPoliciesForRole (needs
+        --include-ram-user-detail)."""
+        account = self._account(scope, account_label)
+        self_uid = str(_dig(self.ev.data(scope, "identity/caller-identity"), "AccountId") or "")
+        for role in _as_list(_dig(self.ev.data(scope, "ram/roles"), "Roles", "Role")):
+            if not isinstance(role, dict) or not role.get("RoleName"):
+                continue
+            name = str(role["RoleName"])
+            trust = self._parse_trust(role.get("AssumeRolePolicyDocument"))
+            principals = self._trust_principals(trust)
+            admin = self._role_has_admin(scope, name)
+            ecs_assumable = any(p.endswith("ecs.aliyuncs.com") or p == "ecs.aliyuncs.com"
+                                for p in principals.get("service", []))
+            anyone = principals.get("anonymous", False)
+            external_accounts = [a for a in principals.get("accounts", [])
+                                 if self_uid and self_uid not in a]
+
+            if anyone and admin is not False:
+                self.fb.add(
+                    "RAM", severity="Critical" if admin else "High", pillar="security", domain="ram",
+                    account=account, findingType="role-assumable-by-anyone",
+                    title=f"RAMロールが任意プリンシパル(*)からassume可能: {name}"
+                          + ("(管理者権限)" if admin else ""),
+                    scope=f"{account_label} / role {name}",
+                    evidence=f"raw/{scope + '/' if scope else ''}ram/roles.json → AssumeRolePolicyDocument Principal '*'",
+                    current=f"信頼ポリシーが Principal=* を許可{'。付与ポリシーに管理者権限あり' if admin else ''}",
+                    expected="assume可能元を特定サービス/アカウント/条件に限定。管理者権限ロールは特に厳格化",
+                    gap="誰でも(条件次第で外部含む)このロールを引き受けられる",
+                    risk=("任意プリンシパルが管理者権限を取得→アカウント乗っ取り(AP-8)" if admin
+                          else "任意プリンシパルがこのロールの権限を取得できる"),
+                    priorityReason="信頼境界の全開放。攻撃対象領域が最大化する。",
+                    remediation="信頼ポリシーの Principal を最小化(特定サービス/アカウント+Condition)。",
+                    validation="AssumeRolePolicyDocument に Principal=* が無い",
+                    confidence="High", externalExposure=False, tags=["ciem", "ram-role", "trust"],
+                )
+            elif ecs_assumable and admin:
+                self.fb.add(
+                    "RAM", severity="High", pillar="security", domain="ram",
+                    account=account, findingType="ecs-role-admin",
+                    title=f"ECSインスタンスロールが管理者権限: {name}",
+                    scope=f"{account_label} / role {name}",
+                    evidence=f"raw/{scope + '/' if scope else ''}ram/roles.json (trust=ecs) + "
+                             f"ram/policies-for-role/{name}.json (AdministratorAccess/FullAccess)",
+                    current="ecs.aliyuncs.com がassume可能かつ管理者/広範権限を付与",
+                    expected="インスタンスロールは最小権限。管理者権限を持たせない",
+                    gap="このロールを持つECSが侵害されると管理者権限が奪われる",
+                    risk="公網公開ECS(EXPOSURE)→メタデータ→本ロールの一時認証→アカウント全体へ横展開(AP-1)",
+                    priorityReason="公開ECSと組み合わさると即Critical級。まず権限を絞る。",
+                    remediation="ロールの付与ポリシーを最小権限に。ECSメタデータ加固モードを有効化。",
+                    validation="ListPoliciesForRole に AdministratorAccess/広範FullAccessが無い",
+                    confidence="Medium" if admin is True else "Low",
+                    externalExposure=False, tags=["ciem", "ram-role", "instance-role", "ap-1"],
+                )
+            elif external_accounts and admin is not False:
+                self.fb.add(
+                    "RAM", severity="Medium", pillar="security", domain="ram",
+                    account=account, findingType="role-cross-account-trust",
+                    title=f"RAMロールが外部アカウントからassume可能: {name}",
+                    scope=f"{account_label} / role {name}",
+                    evidence=f"raw/{scope + '/' if scope else ''}ram/roles.json → 信頼先に外部UID "
+                             f"{', '.join(external_accounts[:3])}",
+                    current="信頼ポリシーが現アカウント以外のRAMプリンシパルを許可",
+                    expected="外部信頼は意図した相手のみ。ExternalId等の条件で保護",
+                    gap="外部アカウントがこのロールを引き受け可能(意図的パートナー連携なら受容)",
+                    risk="外部/委任先の侵害が波及。管理者権限付きなら影響大",
+                    remediation="信頼先UIDを確認し不要なら削除。必要ならExternalId/Conditionを付与。",
+                    validation="信頼先が意図した外部アカウントのみ",
+                    confidence="Medium", externalExposure=False, tags=["ciem", "ram-role", "cross-account"],
+                )
+
+    @staticmethod
+    def _parse_trust(doc: Any) -> Any:
+        """AssumeRolePolicyDocument may be a JSON string or an already-parsed dict."""
+        if isinstance(doc, dict):
+            return doc
+        if isinstance(doc, str) and doc.strip():
+            try:
+                return json.loads(doc)
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    @staticmethod
+    def _trust_principals(trust: Any) -> dict[str, Any]:
+        """Extract Allow-statement principals from a trust policy into
+        {service:[...], accounts:[...], anonymous:bool}."""
+        services: list[str] = []
+        accounts: list[str] = []
+        anonymous = False
+        for stmt in _as_list(_dig(trust, "Statement")):
+            if not isinstance(stmt, dict) or str(stmt.get("Effect", "")).lower() != "allow":
+                continue
+            principal = stmt.get("Principal")
+            if principal == "*" or (isinstance(principal, str) and principal.strip() == "*"):
+                anonymous = True
+                continue
+            if not isinstance(principal, dict):
+                continue
+            for svc in _str_list(principal.get("Service")):
+                services.append(svc)
+            for ram in _str_list(principal.get("RAM")):
+                if ram.strip() == "*":
+                    anonymous = True
+                else:
+                    accounts.append(ram)
+            if "*" in _str_list(principal.get("Federated")):
+                anonymous = True
+        return {"service": services, "accounts": accounts, "anonymous": anonymous}
+
+    def _role_has_admin(self, scope: str, role_name: str) -> bool | None:
+        """True/False if the role's attached policies are known, else None
+        (per-role policies were not collected — --include-ram-user-detail off)."""
+        data = self.ev.data(scope, f"ram/policies-for-role/{role_name}")
+        if data is None:
+            return None
+        policies = _as_list(_dig(data, "Policies", "Policy"))
+        for p in policies:
+            pname = p.get("PolicyName") if isinstance(p, dict) else None
+            if isinstance(pname, str) and (pname == "AdministratorAccess" or pname.endswith("FullAccess")):
+                return True
+        return False
+
     def detect_ram_users(self, scope: str, account_label: str) -> None:
         """AP-3: AdministratorAccess user without MFA (+ active AK) and stale
         active AccessKeys. Uses the per-user detail collected with
@@ -1495,6 +1622,8 @@ class Triage:
         audit_by_account: dict[str, str] = {}
         lb_by_account: dict[str, list[str]] = {}
         db_by_account: dict[str, list[str]] = {}
+        public_sg_by_account: dict[str, list[str]] = {}
+        ecs_role_by_account: dict[str, list[str]] = {}
         for f in self.fb.findings:
             acct = f.get("account") or "management"
             ftype = f.get("findingType", "")
@@ -1506,6 +1635,10 @@ class Triage:
                 lb_by_account.setdefault(acct, []).append(f["id"])
             if ftype == "db-whitelist-open":
                 db_by_account.setdefault(acct, []).append(f["id"])
+            if ftype == "sg-open-ingress" and "reachable-public" in f.get("tags", []):
+                public_sg_by_account.setdefault(acct, []).append(f["id"])
+            if ftype == "ecs-role-admin":
+                ecs_role_by_account.setdefault(acct, []).append(f["id"])
 
         # AP-5
         for acct, exposure_ids in exposure_by_account.items():
@@ -1531,6 +1664,25 @@ class Triage:
                         f["risk"] = (f.get("risk", "")
                                      + " 要確認: 公開LB配下のアプリからSSRF/内部到達で公開DBに刺さる経路がないか(AP-2)。").strip()
 
+        # AP-1: a reachable public ECS (open SG on a public-IP host) + an admin
+        # instance role in the same account = the classic public-workload → role →
+        # takeover path. Link + escalate the role finding to Critical (both halves
+        # are evidence-backed: reachability is proven, the role IS admin).
+        for acct, role_ids in ecs_role_by_account.items():
+            sg_ids = public_sg_by_account.get(acct)
+            if not sg_ids:
+                continue
+            for rid in role_ids:
+                for sid in sg_ids:
+                    self._link(rid, sid)
+                for f in self.fb.findings:
+                    if f["id"] == rid:
+                        f["severity"] = "Critical"
+                        if "AP-1" not in f.get("risk", ""):
+                            f["risk"] = (f.get("risk", "")
+                                         + " 同一アカウントに公網到達可能なECSが存在: 公開ECS→本ロール→"
+                                           "アカウント乗っ取りの経路が現実的(AP-1)。").strip()
+
     # ---- orchestration ---------------------------------------------------
     def run(self) -> None:
         for scope, account_label in self.ev.scopes():
@@ -1545,6 +1697,7 @@ class Triage:
             self.detect_public_ip_inventory(scope, account_label)
             self.detect_root_and_mfa(scope, account_label)
             self.detect_ram_users(scope, account_label)
+            self.detect_ram_roles(scope, account_label)
             self.detect_password_policy(scope, account_label)
             self.detect_security_preference(scope, account_label)
             self.detect_cloud_config(scope, account_label)

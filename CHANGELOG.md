@@ -3,6 +3,20 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.9.0] - 2026-07-03 — RAM ロール権限分析(CIEM / attack path)
+
+### Added
+- **コレクタ: `ListRoles`(信頼ポリシー同梱)を常時収集**し、`--include-ram-user-detail`
+  時に各ロールの `ListPoliciesForRole`(付与権限)を展開(`--max-ram-roles`、identifierガード)。
+- **トリアージ: CIEM(entitlement)分析** — 信頼(誰がassume可能)× 権限(何ができる):
+  - 任意プリンシパル(`Principal:*` / `RAM:["*"]`)からassume可能なロール → RAM High
+    (付与ポリシーが管理者権限なら Critical)。
+  - **ECS からassume可能かつ管理者/広範FullAccess のインスタンスロール → RAM High**。
+    さらに**同一アカウントに公網到達可能なECS(reachable-public SG)が存在すると AP-1 として
+    相互リンクし Critical へ自動エスカレーション**(公開ワークロード→ロール→乗っ取り)。
+  - 現アカウント以外を信頼するロール(外部/クロスアカウント trust)→ RAM Medium(要確認)。
+  - 信頼ポリシーは JSON文字列/dict 両対応、`Service`/`RAM`/`Federated`/`*` を解釈。
+
 ## [1.8.0] - 2026-07-03 — KMS 鍵ポスチャ(コレクタ + トリアージ)
 
 ### Added

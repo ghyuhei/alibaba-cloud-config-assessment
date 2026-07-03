@@ -1003,6 +1003,51 @@ class Triage:
                 return True
         return False
 
+    def detect_custom_policies(self, scope: str, account_label: str) -> None:
+        """Custom RAM policies that grant Action:* on Resource:* are shadow-admin
+        — an over-privilege that policy names hide. Needs the policy document
+        (GetPolicy via --include-ram-user-detail)."""
+        account = self._account(scope, account_label)
+        for policy in _as_list(_dig(self.ev.data(scope, "ram/policies-custom"), "Policies", "Policy")):
+            if not isinstance(policy, dict) or not policy.get("PolicyName"):
+                continue
+            name = str(policy["PolicyName"])
+            doc_raw = _find_first(self.ev.data(scope, f"ram/policy-doc/{name}"),
+                                  re.compile(r"^PolicyDocument$", re.IGNORECASE))
+            document = self._parse_trust(doc_raw)  # same JSON-string-or-dict handling
+            if document is None:
+                continue
+            if self._policy_is_wildcard_admin(document):
+                self.fb.add(
+                    "RAM", severity="High", pillar="security", domain="ram",
+                    account=account, findingType="custom-policy-wildcard-admin",
+                    title=f"実質管理者権限のカスタムポリシー(Action:* Resource:*): {name}",
+                    scope=f"{account_label} / custom policy {name}",
+                    evidence=f"raw/{scope + '/' if scope else ''}ram/policy-doc/{name}.json "
+                             "→ Allow Action:* Resource:*",
+                    current="カスタムポリシーが全アクション×全リソースを Allow",
+                    expected="最小権限。ワイルドカードは必要な操作/リソースに限定",
+                    gap="ポリシー名では分からない管理者相当の権限が付与されている",
+                    risk="このポリシーを持つユーザー/ロール/グループは実質何でもできる。権限昇格の温床",
+                    priorityReason="付与先(ユーザー/ロール)次第で即アカウント掌握。まず範囲を絞る。",
+                    remediation="Action/Resource を必要最小限へ。管理者相当が必要なら AdministratorAccess を明示付与し監査。",
+                    validation="当該カスタムポリシーに Action:* かつ Resource:* の Allow が無い",
+                    confidence="High", externalExposure=False, tags=["ciem", "custom-policy", "wildcard"],
+                )
+
+    @staticmethod
+    def _policy_is_wildcard_admin(document: Any) -> bool:
+        for stmt in _as_list(_dig(document, "Statement")):
+            if not isinstance(stmt, dict) or str(stmt.get("Effect", "")).lower() != "allow":
+                continue
+            actions = _str_list(stmt.get("Action")) or _str_list(stmt.get("action"))
+            resources = _str_list(stmt.get("Resource")) or _str_list(stmt.get("resource"))
+            action_all = any(a in ("*", "*:*") for a in actions)
+            resource_all = any(r == "*" for r in resources)
+            if action_all and resource_all:
+                return True
+        return False
+
     def detect_ram_users(self, scope: str, account_label: str) -> None:
         """AP-3: AdministratorAccess user without MFA (+ active AK) and stale
         active AccessKeys. Uses the per-user detail collected with
@@ -1698,6 +1743,7 @@ class Triage:
             self.detect_root_and_mfa(scope, account_label)
             self.detect_ram_users(scope, account_label)
             self.detect_ram_roles(scope, account_label)
+            self.detect_custom_policies(scope, account_label)
             self.detect_password_policy(scope, account_label)
             self.detect_security_preference(scope, account_label)
             self.detect_cloud_config(scope, account_label)

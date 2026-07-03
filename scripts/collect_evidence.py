@@ -603,11 +603,14 @@ class Collector:
         if not self.args.dry_run:
             self._expand_ram_users()
             self._expand_ram_roles()
+            self._expand_custom_policies()
         elif self.args.include_ram_user_detail and is_management:
             self.commands.append({"note": "dynamic: per-user ListAccessKeys/ListPoliciesForUser "
                                           "(per account, bounded by --max-ram-users)"})
             self.commands.append({"note": "dynamic: per-role ListPoliciesForRole "
                                           "(entitlement/attack-path analysis; bounded by --max-ram-roles)"})
+            self.commands.append({"note": "dynamic: per-custom-policy GetPolicy "
+                                          "(wildcard-admin detection; bounded by --max-custom-policies)"})
 
         if not self.args.regions and is_management and not (self.args.dry_run and self.args.all_regions):
             self._warn_no_regions()
@@ -887,6 +890,34 @@ class Collector:
                 })
                 continue
             self.run_aliyun(f"ram/policies-for-role/{name}", "ram", "ListPoliciesForRole", {"RoleName": name})
+
+    def _expand_custom_policies(self) -> None:
+        """Fetch each CUSTOM policy document (GetPolicy). ListPolicies returns
+        names only; the document is where a wildcard ``Action:* Resource:*``
+        shadow-admin grant hides."""
+        if not self.args.include_ram_user_detail:
+            return
+        policies = _as_list(_dig(self._load_raw("ram/policies-custom"), "Policies", "Policy"))
+        if len(policies) > self.args.max_custom_policies:
+            self.add_coverage_gap({
+                "label": "ram/policy-doc", "reason": "custom-policy-limit",
+                "detail": f"{len(policies)} custom policies; documents fetched for first "
+                          f"{self.args.max_custom_policies} only (raise --max-custom-policies). "
+                          "A wildcard-admin custom policy beyond the limit would be MISSED.",
+            })
+        for policy in policies[: self.args.max_custom_policies]:
+            name = policy.get("PolicyName") if isinstance(policy, dict) else None
+            if not name:
+                continue
+            if not is_safe_identifier(name):
+                self.errors.append({"label": "ram/policy-doc", "error": f"skipped unsafe PolicyName: {name!r}"})
+                self.add_coverage_gap({
+                    "label": "ram/policy-doc", "reason": "invalid-policy-name",
+                    "detail": f"ListPolicies returned an unusable PolicyName {name!r}; its document is unassessed.",
+                })
+                continue
+            self.run_aliyun(f"ram/policy-doc/{name}", "ram", "GetPolicy",
+                            {"PolicyType": "Custom", "PolicyName": name})
 
     def _expand_security_groups(self, region: str, groups: Any) -> None:
         # `groups` is the merged security-group list returned by the paginator.
@@ -1548,6 +1579,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-ram-users", type=int, default=50)
     p.add_argument("--max-ram-roles", type=int, default=200,
                    help="Max RAM roles to fetch attached policies for (entitlement analysis).")
+    p.add_argument("--max-custom-policies", type=int, default=200,
+                   help="Max custom RAM policies to fetch documents for (wildcard-admin detection).")
     p.add_argument("--max-folders", type=int, default=100)
     p.add_argument("--max-cp-targets", type=int, default=200,
                    help="Max folders/accounts to fetch Control Policy attachments for.")
@@ -1590,7 +1623,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--max-db-instances must be >= 1")
     if args.max_kms_keys < 1:
         p.error("--max-kms-keys must be >= 1")
-    for name in ("max_ram_users", "max_ram_roles", "max_folders", "max_sg_attributes", "max_oss_buckets", "timeout"):
+    for name in ("max_ram_users", "max_ram_roles", "max_custom_policies", "max_folders",
+                 "max_sg_attributes", "max_oss_buckets", "timeout"):
         if getattr(args, name) < 1:
             p.error(f"--{name.replace('_', '-')} must be >= 1")
     return args

@@ -480,6 +480,16 @@ def test_collector() -> None:
           seen_roles == ["ram/policies-for-role/ok-role"])
     check("collector: unsafe RoleName -> coverage gap",
           any(g.get("reason") == "invalid-role-name" for g in colr.coverage_gaps))
+    colp = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-pol-"),
+                                       "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
+    colp.save("raw/ram/policies-custom.json", {"data": {"Policies": {"Policy": [
+        {"PolicyName": "ok-pol"}, {"PolicyName": "bad name!"}]}}})
+    seen_pol: list = []
+    colp.run_aliyun = lambda label, *a, **k: (seen_pol.append((label, a)), {})[1]  # type: ignore[method-assign]
+    colp._expand_custom_policies()
+    check("collector: GetPolicy(Custom) only for safe PolicyNames + correct params",
+          seen_pol == [("ram/policy-doc/ok-pol", ("ram", "GetPolicy",
+                                                  {"PolicyType": "Custom", "PolicyName": "ok-pol"}))])
     errs = json.loads((pathlib.Path(tmp) / "errors.json").read_text())
     check("dry-run: no errors recorded", errs == [])
     # KMS key-metadata expansion is read-only and identifier-guarded.
@@ -1246,6 +1256,14 @@ def _triage_fixture(root: pathlib.Path) -> None:
         {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
     rpc("ram/policies-for-role/r-clean", {"Policies": {"Policy": [
         {"PolicyName": "AliyunOSSReadOnlyAccess", "PolicyType": "System"}]}})
+    # Custom policies: one wildcard-admin (High), one scoped (clean).
+    rpc("ram/policies-custom", {"Policies": {"Policy": [
+        {"PolicyName": "shadow-admin"}, {"PolicyName": "scoped-oss"}]}})
+    rpc("ram/policy-doc/shadow-admin", {"DefaultPolicyVersion": {"PolicyDocument": json.dumps(
+        {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}], "Version": "1"})}})
+    rpc("ram/policy-doc/scoped-oss", {"DefaultPolicyVersion": {"PolicyDocument": json.dumps(
+        {"Statement": [{"Effect": "Allow", "Action": ["oss:GetObject"],
+                        "Resource": ["acs:oss:*:*:mybucket/*"]}], "Version": "1"})}})
     rpc("ram/password-policy", {"PasswordPolicy": {"MinimumPasswordLength": 6}})
     rpc("ram/security-preference", {"SecurityPreference": {
         "LoginProfilePreference": {"EnforceMFAForLogin": False}}})
@@ -1359,6 +1377,14 @@ def test_triage() -> None:
                   for f in by_type["ecs-role-admin"]))
     check("triage: role trusting external account -> Medium",
           sev("role-cross-account-trust") == ["Medium"])
+    check("triage: wildcard-admin custom policy -> High (scoped policy clean)",
+          sev("custom-policy-wildcard-admin") == ["High"]
+          and any("shadow-admin" in f.get("scope", "") for f in by_type["custom-policy-wildcard-admin"])
+          and not any("scoped-oss" in f.get("scope", "") for f in by_type["custom-policy-wildcard-admin"]))
+    check("triage: wildcard-admin matcher (Action:* Resource:* only)",
+          tf.Triage._policy_is_wildcard_admin({"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]})
+          and not tf.Triage._policy_is_wildcard_admin(
+              {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": ["acs:oss:*:*:b/*"]}]}))
     check("triage: scoped ECS role (read-only) not flagged",
           not any("r-clean" in f.get("scope", "") for f in findings))
     check("triage: trust parser handles string vs dict + wildcard RAM",

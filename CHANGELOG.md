@@ -6,6 +6,11 @@
 ## [1.9.0] - 2026-07-03 — RAM ロール権限分析(CIEM / attack path)
 
 ### Added
+- **カスタムポリシーのワイルドカード管理者検出**: コレクタが `--include-ram-user-detail`
+  時に各カスタムポリシーの `GetPolicy`(読み取り専用、`--max-custom-policies`、identifierガード)
+  を収集。トリアージは `Action:*` かつ `Resource:*` の Allow を持つカスタムポリシーを
+  「実質管理者権限(shadow admin)」として RAM High で検出(ポリシー名では分からない過剰権限)。
+
 - **コレクタ: `ListRoles`(信頼ポリシー同梱)を常時収集**し、`--include-ram-user-detail`
   時に各ロールの `ListPoliciesForRole`(付与権限)を展開(`--max-ram-roles`、identifierガード)。
 - **トリアージ: CIEM(entitlement)分析** — 信頼(誰がassume可能)× 権限(何ができる):

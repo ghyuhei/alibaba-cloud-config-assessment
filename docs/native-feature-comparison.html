@@ -1,0 +1,293 @@
+<title>Aliネイティブ機能との差分 — 車輪の再発明マップ</title>
+<style>
+  :root{
+    --ground:#f5f6f8; --panel:#ffffff; --ink:#16202b; --muted:#5b6b7a; --faint:#8695a4;
+    --hair:#e3e7ec; --steel:#2c6b8a; --steel-wash:#eef4f7;
+    --reinvent:#b23b3b; --reinvent-wash:#f9edec;
+    --partial:#b0791a; --partial-wash:#faf3e6;
+    --additive:#1f7a68; --additive-wash:#e9f4f1;
+    --sans:-apple-system,"Segoe UI",system-ui,Roboto,"Helvetica Neue",Arial,"Hiragino Kaku Gothic ProN","Yu Gothic",Meiryo,sans-serif;
+    --mono:ui-monospace,"SF Mono","Menlo","Cascadia Code","Consolas",monospace;
+    --serif:Georgia,"Times New Roman","Yu Mincho",serif;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--ground);color:var(--ink);font-family:var(--sans);
+    line-height:1.6;font-size:16px;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+  .wrap{max-width:1080px;margin:0 auto;padding:clamp(20px,5vw,56px) clamp(16px,4vw,40px)}
+  .eyebrow{font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--steel);margin:0 0 14px}
+  h1{font-size:clamp(28px,5vw,44px);line-height:1.12;font-weight:800;letter-spacing:-.02em;
+    text-wrap:balance;margin:0 0 18px}
+  h1 em{font-style:normal;color:var(--reinvent)}
+  .lede{font-family:var(--serif);font-size:clamp(18px,2.4vw,22px);line-height:1.5;color:#28323d;
+    max-width:64ch;margin:0 0 22px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px 22px;font-size:13px;color:var(--muted);
+    padding-top:18px;border-top:1px solid var(--hair)}
+  .meta b{color:var(--ink);font-weight:600}
+  h2{font-size:clamp(19px,2.6vw,24px);font-weight:750;letter-spacing:-.01em;margin:0 0 4px}
+  .sectlead{color:var(--muted);font-size:14.5px;margin:0 0 20px;max-width:70ch}
+  section{margin-top:clamp(40px,6vw,64px)}
+  .rule{height:1px;background:var(--hair);border:0;margin:0}
+
+  /* TL;DR callout */
+  .tldr{background:var(--panel);border:1px solid var(--hair);border-left:4px solid var(--reinvent);
+    border-radius:10px;padding:22px 24px;box-shadow:0 1px 2px rgba(22,32,43,.04)}
+  .tldr .tag{display:inline-block;font-family:var(--mono);font-size:11.5px;font-weight:600;color:var(--reinvent);
+    background:var(--reinvent-wash);border-radius:4px;padding:3px 8px;margin-bottom:12px;letter-spacing:.02em}
+  .tldr p{margin:0 0 10px;font-size:15.5px}
+  .tldr p:last-child{margin-bottom:0}
+  .tldr q{font-style:italic;color:#28323d}
+
+  /* verdict tiles */
+  .tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .tile{background:var(--panel);border:1px solid var(--hair);border-radius:10px;padding:18px 18px 16px;
+    position:relative;overflow:hidden}
+  .tile::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px}
+  .tile.r::before{background:var(--reinvent)} .tile.p::before{background:var(--partial)} .tile.a::before{background:var(--additive)}
+  .tile .n{font-size:34px;font-weight:800;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1}
+  .tile.r .n{color:var(--reinvent)} .tile.p .n{color:var(--partial)} .tile.a .n{color:var(--additive)}
+  .tile .lab{font-weight:700;font-size:14.5px;margin:8px 0 2px}
+  .tile .sub{font-size:12.5px;color:var(--muted);line-height:1.45}
+
+  /* comparison table */
+  .tablewrap{overflow-x:auto;border:1px solid var(--hair);border-radius:10px;background:var(--panel)}
+  table{width:100%;border-collapse:collapse;min-width:680px}
+  caption{caption-side:top;text-align:left;font-weight:700;font-size:13px;color:var(--steel);
+    padding:16px 18px 2px;letter-spacing:.02em}
+  thead th{font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);
+    text-align:left;font-weight:700;padding:12px 16px;border-bottom:1px solid var(--hair);white-space:nowrap}
+  tbody td{padding:14px 16px;border-bottom:1px solid var(--hair);vertical-align:top;font-size:14px}
+  tbody tr:last-child td{border-bottom:0}
+  tbody tr td:first-child{border-left:4px solid transparent}
+  tr.r td:first-child{border-left-color:var(--reinvent)}
+  tr.p td:first-child{border-left-color:var(--partial)}
+  tr.a td:first-child{border-left-color:var(--additive)}
+  .cap{font-weight:650;color:var(--ink);display:block;margin-bottom:3px}
+  .capnote{color:var(--muted);font-size:12.5px;line-height:1.45}
+  code,.m{font-family:var(--mono);font-size:12.5px;background:#f1f4f6;border:1px solid var(--hair);
+    border-radius:4px;padding:1px 5px;color:#243441;white-space:nowrap}
+  .native{color:#33414e;font-size:13.5px;line-height:1.5}
+  .native .m{white-space:normal;display:inline}
+  .chip{display:inline-block;font-size:12px;font-weight:700;border-radius:5px;padding:3px 9px;white-space:nowrap}
+  .chip.r{color:var(--reinvent);background:var(--reinvent-wash)}
+  .chip.p{color:var(--partial);background:var(--partial-wash)}
+  .chip.a{color:var(--additive);background:var(--additive-wash)}
+  .conf{font-family:var(--mono);font-size:11px;color:var(--faint);white-space:nowrap}
+  .conf b{color:var(--additive);font-weight:700}
+  .conf.rep b{color:var(--partial)} .conf.chk b{color:var(--faint)}
+
+  /* niche cards */
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+  .card{background:var(--panel);border:1px solid var(--hair);border-top:3px solid var(--additive);
+    border-radius:10px;padding:18px 20px}
+  .card h3{margin:0 0 7px;font-size:15.5px;font-weight:750;letter-spacing:-.01em}
+  .card p{margin:0;font-size:13.5px;color:#33414e;line-height:1.55}
+  .card .k{font-family:var(--mono);font-size:11px;color:var(--additive);font-weight:700;
+    text-transform:uppercase;letter-spacing:.06em;display:block;margin-bottom:9px}
+
+  /* positioning */
+  .pos{background:#132029;color:#e8eef2;border-radius:12px;padding:clamp(22px,4vw,34px)}
+  .pos .eyebrow{color:#7fb2cc}
+  .pos h2{color:#fff}
+  .pos .from{color:#f0a9a3;font-family:var(--mono);font-size:13px}
+  .pos .to{color:#8fd6c4;font-family:var(--mono);font-size:13px}
+  .pos ul{margin:16px 0 0;padding:0;list-style:none;display:grid;gap:10px}
+  .pos li{padding-left:22px;position:relative;font-size:14.5px;color:#cdd8df;line-height:1.5}
+  .pos li::before{content:"→";position:absolute;left:0;color:#8fd6c4;font-weight:700}
+  .pos li b{color:#fff;font-weight:650}
+  .arrowline{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 4px;font-size:13px}
+
+  /* sources */
+  .legend{display:flex;flex-wrap:wrap;gap:14px 20px;font-size:12.5px;color:var(--muted);margin-bottom:18px}
+  .legend span{display:inline-flex;align-items:center;gap:7px}
+  .swatch{width:11px;height:11px;border-radius:3px;flex:none}
+  ol.src{margin:0;padding-left:20px;font-size:13px;color:var(--muted);line-height:1.7}
+  ol.src a{color:var(--steel);text-decoration:none;border-bottom:1px solid #c9d6de;word-break:break-all}
+  ol.src a:hover{border-bottom-color:var(--steel)}
+  .caveat{font-size:12.5px;color:var(--faint);margin-top:16px;line-height:1.6;
+    border-top:1px dashed var(--hair);padding-top:16px}
+  a:focus-visible,.card:focus-visible{outline:2px solid var(--steel);outline-offset:2px}
+  @media(max-width:560px){.tiles{grid-template-columns:1fr}}
+</style>
+
+<div class="wrap">
+
+  <header>
+    <p class="eyebrow">Engineering fact-check · 2026-07-04</p>
+    <h1>このツールの検出ロジックの多くは、Alibaba が<em>すでにネイティブで提供している</em>機能の再実装</h1>
+    <p class="lede">「Wiz を軽く超える」は事実に照らすと過大です。Alibaba Cloud は Cloud Config(設定コンプライアンス)と Security Center(CSPM＋攻撃パス分析)という Wiz 相当の製品をすでに持っています。本ツールの価値は“検出の網羅性”ではなく、それらを有効化していなくても動く軽量・証跡ベース・オフラインという別の軸にあります。</p>
+    <div class="meta">
+      <span><b>対象</b> alibaba-cloud-config-assessment skill v1.9.0</span>
+      <span><b>比較先</b> Cloud Config / Security Center CSPM</span>
+      <span><b>方法</b> 各主張を公式ドキュメントで確認(出典は末尾)</span>
+    </div>
+  </header>
+
+  <section>
+    <div class="tldr">
+      <span class="tag">FACT-CHECK による自己修正</span>
+      <p>本ツールの目玉として実装した <b>AP-1(公開ECS → インスタンスRAMロール → OSS/管理権限)</b> は、Security Center の<b>攻撃パス分析(攻击路径分析)がまさに同じ例で公式に提供済み</b>です。ドキュメントの記載例:</p>
+      <p><q>a compromised ECS instance that holds a RAM role with access to OSS buckets represents a multi-hop attack path</q></p>
+      <p>さらに同機能は<b>クロスアカウントのロール引き受け・ロール/ユーザーによる権限昇格・AccessKey異常</b>も網羅します。つまり AP-1/AP-3/AP-8 は“Wiz超え”ではなく、Alibaba の有料機能の再発明です。<b>これはツールを否定するものではなく、正しい立ち位置を選ぶための事実</b>です。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>判定のサマリ</h2>
+    <p class="sectlead">検出・分析の主要能力を20項目に分解し、ネイティブ機能との重なりで色分けしました。</p>
+    <div class="tiles">
+      <div class="tile r">
+        <div class="n">11</div>
+        <div class="lab">車輪の再発明</div>
+        <div class="sub">Config のマネージドルール、または Security Center CSPM/攻撃パスが同等以上を提供済み。</div>
+      </div>
+      <div class="tile p">
+        <div class="n">4</div>
+        <div class="lab">部分的に重複</div>
+        <div class="sub">ネイティブでも概ね拾えるが、本ツールが薄い付加価値(重み付け・無効化時動作)を持つ。</div>
+      </div>
+      <div class="tile a">
+        <div class="n">5</div>
+        <div class="lab">独自(非再発明)</div>
+        <div class="sub">ネイティブが構造的に提供しない領域。ここがツールの実質的な存在意義。</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>能力 × ネイティブ機能 マッピング</h2>
+    <p class="sectlead">「確度」は各主張の裏取り状況。<span class="conf"><b>✓確認</b></span>=公式Docで確認 / <span class="conf rep"><b>▲報告</b></span>=検索結果・第三者情報ベース / <span class="conf chk"><b>？要確認</b></span>=未確定。</p>
+
+    <div class="tablewrap">
+      <table>
+        <caption>A. リソース単位の設定検査(最も重複が大きい)</caption>
+        <thead><tr><th>本ツールの検出</th><th>Alibaba ネイティブの等価物(確認済)</th><th>判定</th><th>確度</th></tr></thead>
+        <tbody>
+          <tr class="r"><td><span class="cap">OSS 公開ACL / BPA / 匿名policy</span><span class="capnote">public-read-write / public-read / Principal:*</span></td>
+            <td class="native">Cloud Config マネージドルール <span class="m">oss-bucket-public-write-prohibited</span> ほか(ACL=Private判定)。Security Center CSPM「publicly accessible OSS buckets」。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="r"><td><span class="cap">安全组 0.0.0.0/0(機微ポート)</span></td>
+            <td class="native">Config マネージドルール<span class="m">「Security groups do not open high-risk ports to all CIDR blocks」</span>他。Security Center CSPM「overly permissive ECS security group rules」。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="r"><td><span class="cap">RDS/Redis 公開ホワイトリスト</span></td>
+            <td class="native">Config マネージドルール<span class="m">「The RDS instance is not accessible over the Internet, or the IP whitelist is not set to all network segments」</span>。CSPM の DB 公開チェック。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="r"><td><span class="cap">暗号化(ディスク / RDS TDE / OSS SSE)</span></td>
+            <td class="native">Config に個別マネージドルールが存在:<span class="m">「Data/System disk encryption is enabled for ECS instances」「Enable TDE for an RDS instance」「Server-side encryption with KMS is enabled for the OSS bucket」</span>。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="r"><td><span class="cap">KMS 自動ローテーション / 削除予定</span></td>
+            <td class="native">KMS 自体の自動ローテーション機能。CSPM の鍵設定チェック。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf rep"><b>▲報告</b></span></td></tr>
+          <tr class="r"><td><span class="cap">root AK / MFA欠落 / 未使用AK / 弱パスワード</span></td>
+            <td class="native">RAM の <span class="m">GetAccountSecurityPracticeReport</span>(root AK・MFA被覆・未使用AKを算出)を<b>本ツールがそのまま読んで再提示しているだけ</b>。CSPM の RAM チェックも同等。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="p"><td><span class="cap">公開 / 他アカウント共有イメージ</span></td>
+            <td class="native">CSPM のイメージ公開チェックに含まれる可能性が高いが、共有(IsSelfShared)まで拾うかは未確認。</td>
+            <td><span class="chip p">部分的</span></td><td><span class="conf chk"><b>？要確認</b></span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="tablewrap" style="margin-top:16px">
+      <table>
+        <caption>B. 攻撃パス / 複合リスク(“Wiz超え”と称した部分)</caption>
+        <thead><tr><th>本ツールの検出</th><th>Alibaba ネイティブの等価物(確認済)</th><th>判定</th><th>確度</th></tr></thead>
+        <tbody>
+          <tr class="r"><td><span class="cap">AP-1 公開ECS → インスタンスロール → OSS/管理権限</span></td>
+            <td class="native">Security Center <b>攻撃パス分析</b>の<b>公式記載例そのもの</b>(ECS + RAM role → OSS の multi-hop)。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="r"><td><span class="cap">AP-8 クロスアカウントのロール引き受け</span></td>
+            <td class="native">攻撃パス分析「cross-account role assumption risks」として明記。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="r"><td><span class="cap">AP-3 漏えいAK → MFAなし → 権限昇格</span></td>
+            <td class="native">攻撃パス分析の型「Abnormal AccessKey」「Privilege Escalation by Role/User」。</td>
+            <td><span class="chip r">再発明</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="p"><td><span class="cap">到達性による severity 補正(SG×公網IP / DBエンドポイント / Redis免密)</span></td>
+            <td class="native">CSPM の露出資産(exposed asset)相関＋攻撃パスが概ね同等。ただし本ツールは<b>ネイティブを有効化せず</b>単一の証跡から決定論的に算出する点が差。</td>
+            <td><span class="chip p">部分的</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="p"><td><span class="cap">CIEM: ロール信頼×権限 / ワイルドカードcustom policy</span></td>
+            <td class="native">攻撃パスがロールベース到達を扱うため多くは重複。ただし「全ロールの trust×privilege 棚卸し」「<span class="m">Action:* Resource:*</span> の名前で隠れた実質admin検出」という<b>台帳的な列挙</b>はネイティブでは弱い。</td>
+            <td><span class="chip p">部分的</span></td><td><span class="conf rep"><b>▲報告</b></span></td></tr>
+          <tr class="a"><td><span class="cap">監査ログ配信先バケットの公開(Criticalトキシック)</span></td>
+            <td class="native">「ActionTrail の配信先OSSが公開」という特定の相関は、公開バケット単体は CSPM が拾うものの、<b>“監査ログの入れ物が公開”という結線</b>は標準チェックにはない見込み。</td>
+            <td><span class="chip a">独自</span></td><td><span class="conf chk"><b>？要確認</b></span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="tablewrap" style="margin-top:16px">
+      <table>
+        <caption>C. 横断・運用・メタ(ここが実質的な差別化)</caption>
+        <thead><tr><th>本ツールの能力</th><th>Alibaba ネイティブの状況(確認済)</th><th>判定</th><th>確度</th></tr></thead>
+        <tbody>
+          <tr class="a"><td><span class="cap">ゼロ有効化 / エージェントレス / 読み取り専用で動作</span></td>
+            <td class="native">Security Center CSPM の全機能＋攻撃パスは<b>有料版(Advanced/Enterprise/Ultimate または PAYG)</b>で、<b>無料版に攻撃パスは無い</b>。Cloud Config のコンプライアンス評価は概ね無料だが、<b>ルール/コンプライアンスパック/アカウントグループの設定と有効化が前提</b>。本ツールは read-only RAM 認証のみで、いずれの有効化・設定もなしに走る。</td>
+            <td><span class="chip a">独自</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="a"><td><span class="cap">「ネイティブが未整備」自体を検出(メタ監査)</span></td>
+            <td class="native">Config ルール0件 / アカウントグループ未構成 / Control Policy未有効 / 委任管理不在を検出。<b>“Config も CSPM も入っていない”状態を可視化するのは本ツールならでは</b>(ネイティブは自分の不在を教えない)。</td>
+            <td><span class="chip a">独自</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="a"><td><span class="cap">カバレッジの正直さ(未取得→EVIDENCE / fail-closed)</span></td>
+            <td class="native">権限不足・打ち切り・未取得を「問題なし」と読み替えず一級市民化。ネイティブのコンソールは“見えなかった範囲”をこう枠組みしない。</td>
+            <td><span class="chip a">独自</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="a"><td><span class="cap">オフライン・自己完結HTMLレポート(状態/コメント/マスク)</span></td>
+            <td class="native">Config/Security Center はコンソール前提。監査人へ渡せる<b>単一ファイル・オフラインの証跡付き成果物</b>は出さない。</td>
+            <td><span class="chip a">独自</span></td><td><span class="conf"><b>✓確認</b></span></td></tr>
+          <tr class="p"><td><span class="cap">コスト最適化(アイドルEIP/ディスク/停止課金ECS)</span></td>
+            <td class="native">CloudMonitor / コストマネージャの推奨と重複。金額はBSS裏取り前提の控えめ提示。</td>
+            <td><span class="chip p">部分的</span></td><td><span class="conf rep"><b>▲報告</b></span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>では“再発明でない”価値はどこか</h2>
+    <p class="sectlead">検出カタログは基本的にコモディティ(ネイティブと重複)。売れる/使われる理由になるのは次の5点だけです。</p>
+    <div class="cards">
+      <div class="card"><span class="k">01 · 前提を要求しない</span><h3>有効化ゼロで走る</h3><p>Config(ルール未設定)も Security Center(CSPM未購入)も整っていない環境で、read-only 認証だけで即評価。両ネイティブが“入っていない/届いていない”ことも同時に暴く。</p></div>
+      <div class="card"><span class="k">02 · 持ち出せる証跡</span><h3>オフライン成果物</h3><p>収集した生JSONの証跡と、単一HTMLの対話レポート。監査人・オフライン環境・第三者提出に耐える。コンソールにはできない。</p></div>
+      <div class="card"><span class="k">03 · 見えなかった範囲</span><h3>カバレッジの正直さ</h3><p>権限不足・打ち切りを EVIDENCE として明示し fail-closed。ネイティブの“緑=安全”に潜む「そもそも見ていない」を潰す。</p></div>
+      <div class="card"><span class="k">04 · 一気通貫</span><h3>収集→決定論トリアージ→物語</h3><p>証跡収集・危険抽出・ビジネス影響/是正の日本語ナラティブ・レポートを1本のワークフローで。ネイティブは機能が分断。</p></div>
+      <div class="card"><span class="k">05 · 台帳としてのCIEM</span><h3>権限の棚卸し列挙</h3><p>攻撃パス“検知”ではなく、全ロールの trust×privilege と隠れ実質admin(<span class="m">*:*</span>)の<b>網羅的リスト化</b>。是正作業の材料として攻撃パスUIより扱いやすい。</p></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="pos">
+      <p class="eyebrow">推奨する立ち位置</p>
+      <h2>“Wiz超えの検出エンジン” から “ネイティブCSPMの前段＆網羅監査” へ</h2>
+      <div class="arrowline"><span class="from">Wizを軽く超える最強の検出</span> <span style="color:#5b7686">──▶</span> <span class="to">証跡ベースの軽量アセスメント + ネイティブ設定のカバレッジ監査</span></div>
+      <ul>
+        <li><b>売りは検出数ではない。</b>個々の検出は Cloud Config / Security Center と重複。そこで勝負しない。</li>
+        <li><b>「まだ CSPM を入れていない/入れきれていない」組織の初動</b>ツールとして位置づける — 有効化前でも棚卸しでき、導入判断の材料になる。</li>
+        <li><b>「あなたの Security Center / Config は本当に有効で全アカウントに届いているか?」</b>を検査するメタ監査を前面に。これはネイティブ自身にはできない。</li>
+        <li><b>オフライン証跡・カバレッジの正直さ・一気通貫レポート</b>を主要な差別化として磨く。</li>
+        <li>攻撃パス相関は<b>ネイティブに委譲</b>し、本ツールは“ネイティブが有効か・穴はどこか”に軸足を移すのが誠実で強い。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>凡例・出典・確度</h2>
+    <div class="legend">
+      <span><span class="swatch" style="background:var(--reinvent)"></span>再発明:ネイティブが同等以上を提供</span>
+      <span><span class="swatch" style="background:var(--partial)"></span>部分的:重複+薄い付加価値</span>
+      <span><span class="swatch" style="background:var(--additive)"></span>独自:ネイティブが提供しない</span>
+    </div>
+    <ol class="src">
+      <li>Cloud Config マネージドルール一覧 — <a href="https://www.alibabacloud.com/help/en/cloud-config/latest/managed-rules">alibabacloud.com/help/en/cloud-config/latest/managed-rules</a></li>
+      <li>oss-bucket-public-write-prohibited(マネージドルール) — <a href="https://www.alibabacloud.com/help/en/doc-detail/209147.htm">alibabacloud.com/help/en/doc-detail/209147.htm</a></li>
+      <li>Security Center CSPM / 云平台配置检查 — <a href="https://www.alibabacloud.com/help/en/security-center/user-guide/cspm">alibabacloud.com/help/en/security-center/user-guide/cspm</a></li>
+      <li>Security Center 攻撃パス分析(攻击路径分析) — <a href="https://www.alibabacloud.com/help/en/security-center/user-guide/attack-path-analysis">alibabacloud.com/help/en/security-center/user-guide/attack-path-analysis</a></li>
+      <li>Cloud platform configuration assessment overview — <a href="https://www.alibabacloud.com/help/en/security-center/latest/cloud-platform-configuration-assessment-overview">alibabacloud.com/help/en/security-center/latest/cloud-platform-configuration-assessment-overview</a></li>
+      <li>Cloud Config 製品ページ(コンプライアンス評価の無料範囲・配信先課金) — <a href="https://www.alibabacloud.com/en/product/cloud-config">alibabacloud.com/en/product/cloud-config</a></li>
+    </ol>
+    <div class="tldr" style="border-left-color:var(--additive);margin-bottom:16px">
+      <span class="tag" style="color:var(--additive);background:var(--additive-wash)">第2版 · fact-check による訂正ログ</span>
+      <p><b>訂正①(重要):</b> 初版の「Cloud Config は評価課金」は<b>誤り</b>。Alibaba のドキュメントによれば Config のコンプライアンス評価は概ね<b>無料</b>(課金は SLS/OSS 等の配信先側)。AWS Config の課金モデルと取り違えていた。→ 「コスト回避」ではなく「<b>設定・有効化を要さない</b>」が正しい差別化。</p>
+      <p><b>訂正②(強化):</b> 暗号化(ディスク/RDS TDE/OSS SSE)は Config に個別マネージドルールが<b>実在</b>することを確認し、確度を ▲報告→✓確認 に格上げ(=再発明の裏付けが強化)。SG/RDS 公開も正式ルール名を確認。</p>
+    </div>
+    <p class="caveat"><b>確度の但し書き（誠実のため）:</b> ✓確認=上記公式Docで直接確認した主張。▲報告=公式ページ横断の要約・第三者情報に基づき、個別Docでの逐語確認は未実施。？要確認=未確定（例:CSPMがイメージ共有IsSelfSharedまで拾うか、監査ログ配信先公開を標準チェックが結線するか、CSPMの正確なチェック項目数—検索結果は「100+ free / full set は有料」と「700+項目/70+サービス」が混在し未確定）。判定の色分けは重複度の相対評価であり、環境(有料版の有無・有効化状況)で実際の差分は変わる。本ページ自体も read-only アセスメントと同じ姿勢で、確認できないものは断定せず、誤りは訂正ログに残す。</p>
+  </section>
+
+</div>

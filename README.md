@@ -272,6 +272,7 @@ python3 "$SKILL/scripts/selftest.py"     # オフライン回帰テスト(描画
 - 一部のAPI Action名は時期・partitionで差があるため、`references/evidence-commands.md` では未確認のものを `要API Explorer確認` と明記している。Claudeは確認できない事項を事実として断定しない。
 - 準拠フレーム(等保2.0/MLPS、CIS、PCI、ISO等)は対象組織の版・適用範囲に合わせて確認すること。
 - 公式ドキュメントのアンカーは `references/source-map.md`(Last reviewed 記載)。
+- **ネイティブ機能との差分(誠実な立ち位置)**: 個々の検出の多くは Cloud Config マネージドルール / Security Center CSPM と重複する。本ツールの実質的な価値は「ネイティブ未有効でも read-only で動く」「ネイティブが整っているか自体を監査する」「オフライン証跡付きレポート」にある。事実確認付きの詳細比較は [`docs/native-feature-comparison.html`](docs/native-feature-comparison.html)。
 
 ---
 

@@ -46,6 +46,7 @@ import json
 import pathlib
 import re
 import sys
+import urllib.parse
 from collections.abc import Iterable
 from typing import Any
 
@@ -964,14 +965,23 @@ class Triage:
 
     @staticmethod
     def _parse_trust(doc: Any) -> Any:
-        """AssumeRolePolicyDocument may be a JSON string or an already-parsed dict."""
+        """A policy document (trust policy or custom-policy PolicyDocument) may be
+        an already-parsed dict, a JSON string, or a URL-encoded JSON string
+        (some API/CLI serializations percent-encode it). Try direct parse first,
+        then an unquote fallback — unquote is a no-op on a normal JSON string, so
+        this only ever helps. Returns None when it can't be parsed."""
         if isinstance(doc, dict):
             return doc
         if isinstance(doc, str) and doc.strip():
             try:
                 return json.loads(doc)
             except json.JSONDecodeError:
-                return None
+                pass
+            if "%" in doc:
+                try:
+                    return json.loads(urllib.parse.unquote(doc))
+                except (json.JSONDecodeError, ValueError):
+                    return None
         return None
 
     @staticmethod

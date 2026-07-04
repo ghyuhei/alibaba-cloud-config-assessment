@@ -1395,6 +1395,14 @@ def test_triage() -> None:
     check("triage: _arn_account exact UID (no substring false match)",
           tf.Triage._arn_account("acs:ram::1234567890123456:root") == "1234567890123456"
           and tf.Triage._arn_account("nonsense") == "")
+    check("triage: URL-encoded policy document is parsed (no false-negative)",
+          tf.Triage._trust_principals(tf.Triage._parse_trust(
+              "%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Principal%22%3A%22*%22%7D%5D%7D"
+          ))["anonymous"] is True
+          and tf.Triage._policy_is_wildcard_admin(tf.Triage._parse_trust(
+              '%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C'
+              '%22Action%22%3A%22*%22%2C%22Resource%22%3A%22*%22%7D%5D%7D')) is True
+          and tf.Triage._parse_trust("not json, no percent") is None)
     check("triage: wildcard-admin custom policy -> High (scoped policy clean)",
           sev("custom-policy-wildcard-admin") == ["High"]
           and any("shadow-admin" in f.get("scope", "") for f in by_type["custom-policy-wildcard-admin"])

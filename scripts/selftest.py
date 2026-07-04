@@ -1250,11 +1250,17 @@ def _triage_fixture(root: pathlib.Path) -> None:
                                           "Principal": principal}], "Version": "1"})
     rpc("ram/roles", {"Roles": {"Role": [
         {"RoleName": "r-anyone", "AssumeRolePolicyDocument": trust({"RAM": ["*"]})},
+        {"RoleName": "r-anyone-scoped", "AssumeRolePolicyDocument": trust({"RAM": ["*"]})},
         {"RoleName": "r-ecs-admin", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})},
+        {"RoleName": "r-ecs-broad", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})},
         {"RoleName": "r-ext", "AssumeRolePolicyDocument": trust({"RAM": ["acs:ram::9999888877776666:root"]})},
         {"RoleName": "r-clean", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})}]}})
+    rpc("ram/policies-for-role/r-anyone-scoped", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunECSReadOnlyAccess", "PolicyType": "System"}]}})
     rpc("ram/policies-for-role/r-ecs-admin", {"Policies": {"Policy": [
         {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-role/r-ecs-broad", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunOSSFullAccess", "PolicyType": "System"}]}})
     rpc("ram/policies-for-role/r-clean", {"Policies": {"Policy": [
         {"PolicyName": "AliyunOSSReadOnlyAccess", "PolicyType": "System"}]}})
     # Custom policies: one wildcard-admin (High), one scoped (clean).
@@ -1369,15 +1375,26 @@ def test_triage() -> None:
           and any("3 名" in f["title"] for f in by_type["unused-access-keys"]))
     check("triage: AP-3 admin-no-MFA <-> stale-AK cross-linked",
           by_type["admin-user-no-mfa"][0]["id"] in by_type["stale-access-keys"][0].get("relatedTo", []))
-    # CIEM / RAM role attack-path analysis (Round H).
-    check("triage: role trusting anyone(*) -> High (role-assumable-by-anyone)",
-          sev("role-assumable-by-anyone") == ["High"])
-    check("triage: ECS-assumable admin role -> escalated Critical via AP-1 + SG link",
-          sev("ecs-role-admin") == ["Critical"]
-          and any(f.get("relatedTo") and "AP-1" in f.get("risk", "")
-                  for f in by_type["ecs-role-admin"]))
+    # CIEM / RAM role attack-path analysis (Rounds H + review fixes).
+    def role_sev(role_name):
+        return next((f["severity"] for f in findings
+                     if f.get("findingType", "").startswith(("role-", "ecs-role"))
+                     and f.get("scope", "").endswith(f"role {role_name}")), None)
+    check("triage: role trusting anyone(*), privilege unknown -> High", role_sev("r-anyone") == "High")
+    check("triage: role trusting anyone(*) but scoped -> Medium (not dropped)",
+          role_sev("r-anyone-scoped") == "Medium")
+    check("triage: ECS-assumable ADMIN role -> escalated Critical via AP-1 + SG link",
+          role_sev("r-ecs-admin") == "Critical"
+          and any("r-ecs-admin" in f.get("scope", "") and f.get("relatedTo") and "AP-1" in f.get("risk", "")
+                  for f in by_type.get("ecs-role-admin", [])))
+    check("triage: ECS-assumable BROAD (*FullAccess) role -> Medium, NOT escalated to Critical",
+          role_sev("r-ecs-broad") == "Medium"
+          and not any("ap-1" in f.get("tags", []) for f in by_type.get("ecs-role-broad", [])))
     check("triage: role trusting external account -> Medium",
           sev("role-cross-account-trust") == ["Medium"])
+    check("triage: _arn_account exact UID (no substring false match)",
+          tf.Triage._arn_account("acs:ram::1234567890123456:root") == "1234567890123456"
+          and tf.Triage._arn_account("nonsense") == "")
     check("triage: wildcard-admin custom policy -> High (scoped policy clean)",
           sev("custom-policy-wildcard-admin") == ["High"]
           and any("shadow-admin" in f.get("scope", "") for f in by_type["custom-policy-wildcard-admin"])

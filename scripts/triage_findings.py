@@ -891,58 +891,69 @@ class Triage:
             name = str(role["RoleName"])
             trust = self._parse_trust(role.get("AssumeRolePolicyDocument"))
             principals = self._trust_principals(trust)
-            admin = self._role_has_admin(scope, name)
-            ecs_assumable = any(p.endswith("ecs.aliyuncs.com") or p == "ecs.aliyuncs.com"
+            priv = self._role_privilege(scope, name)  # "admin" | "broad" | "scoped" | None
+            is_admin = priv == "admin"
+            priv_note = ("。付与ポリシーに管理者権限(AdministratorAccess)あり" if is_admin
+                         else "。付与ポリシーに広範な *FullAccess あり" if priv == "broad"
+                         else "。付与ポリシーは未収集(--include-ram-user-detail)" if priv is None else "")
+            ecs_assumable = any(p == "ecs.aliyuncs.com" or p.endswith(".ecs.aliyuncs.com")
                                 for p in principals.get("service", []))
             anyone = principals.get("anonymous", False)
             external_accounts = [a for a in principals.get("accounts", [])
-                                 if self_uid and self_uid not in a]
+                                 if self_uid and self._arn_account(a) not in ("", self_uid)]
 
-            if anyone and admin is not False:
+            if anyone:
+                # An open trust boundary (Principal:*) is a finding regardless of
+                # privilege: Critical for admin, High if broad/unknown, Medium if
+                # the grant is known-scoped.
+                sev = "Critical" if is_admin else "Medium" if priv == "scoped" else "High"
                 self.fb.add(
-                    "RAM", severity="Critical" if admin else "High", pillar="security", domain="ram",
+                    "RAM", severity=sev, pillar="security", domain="ram",
                     account=account, findingType="role-assumable-by-anyone",
                     title=f"RAMロールが任意プリンシパル(*)からassume可能: {name}"
-                          + ("(管理者権限)" if admin else ""),
+                          + ("(管理者権限)" if is_admin else ""),
                     scope=f"{account_label} / role {name}",
                     evidence=f"raw/{scope + '/' if scope else ''}ram/roles.json → AssumeRolePolicyDocument Principal '*'",
-                    current=f"信頼ポリシーが Principal=* を許可{'。付与ポリシーに管理者権限あり' if admin else ''}",
+                    current=f"信頼ポリシーが Principal=* を許可{priv_note}",
                     expected="assume可能元を特定サービス/アカウント/条件に限定。管理者権限ロールは特に厳格化",
                     gap="誰でも(条件次第で外部含む)このロールを引き受けられる",
-                    risk=("任意プリンシパルが管理者権限を取得→アカウント乗っ取り(AP-8)" if admin
+                    risk=("任意プリンシパルが管理者権限を取得→アカウント乗っ取り(AP-8)" if is_admin
                           else "任意プリンシパルがこのロールの権限を取得できる"),
                     priorityReason="信頼境界の全開放。攻撃対象領域が最大化する。",
                     remediation="信頼ポリシーの Principal を最小化(特定サービス/アカウント+Condition)。",
                     validation="AssumeRolePolicyDocument に Principal=* が無い",
                     confidence="High", externalExposure=False, tags=["ciem", "ram-role", "trust"],
                 )
-            elif ecs_assumable and admin:
+            elif ecs_assumable and priv in ("admin", "broad"):
                 self.fb.add(
-                    "RAM", severity="High", pillar="security", domain="ram",
-                    account=account, findingType="ecs-role-admin",
-                    title=f"ECSインスタンスロールが管理者権限: {name}",
+                    "RAM", severity="High" if is_admin else "Medium", pillar="security", domain="ram",
+                    account=account, findingType="ecs-role-admin" if is_admin else "ecs-role-broad",
+                    title=(f"ECSインスタンスロールが管理者権限: {name}" if is_admin
+                           else f"ECSインスタンスロールが広範権限(*FullAccess): {name}"),
                     scope=f"{account_label} / role {name}",
                     evidence=f"raw/{scope + '/' if scope else ''}ram/roles.json (trust=ecs) + "
-                             f"ram/policies-for-role/{name}.json (AdministratorAccess/FullAccess)",
-                    current="ecs.aliyuncs.com がassume可能かつ管理者/広範権限を付与",
+                             f"ram/policies-for-role/{name}.json ({'AdministratorAccess' if is_admin else '*FullAccess'})",
+                    current=f"ecs.aliyuncs.com がassume可能かつ{'管理者' if is_admin else '広範(*FullAccess)'}権限を付与",
                     expected="インスタンスロールは最小権限。管理者権限を持たせない",
-                    gap="このロールを持つECSが侵害されると管理者権限が奪われる",
-                    risk="公網公開ECS(EXPOSURE)→メタデータ→本ロールの一時認証→アカウント全体へ横展開(AP-1)",
-                    priorityReason="公開ECSと組み合わさると即Critical級。まず権限を絞る。",
+                    gap="このロールを持つECSが侵害されると当該権限が奪われる",
+                    risk=("公網公開ECS(EXPOSURE)→メタデータ→本ロールの一時認証→アカウント全体へ横展開(AP-1)"
+                          if is_admin else "このロールを持つECSの侵害で当該サービスの広範な操作(データ持ち出し等)が可能"),
+                    priorityReason="公開ECSと組み合わさると優先度が上がる。まず権限を絞る。",
                     remediation="ロールの付与ポリシーを最小権限に。ECSメタデータ加固モードを有効化。",
                     validation="ListPoliciesForRole に AdministratorAccess/広範FullAccessが無い",
-                    confidence="Medium" if admin is True else "Low",
-                    externalExposure=False, tags=["ciem", "ram-role", "instance-role", "ap-1"],
+                    confidence="High",
+                    externalExposure=False,
+                    tags=["ciem", "ram-role", "instance-role"] + (["ap-1"] if is_admin else []),
                 )
-            elif external_accounts and admin is not False:
+            elif external_accounts:
                 self.fb.add(
-                    "RAM", severity="Medium", pillar="security", domain="ram",
+                    "RAM", severity="High" if is_admin else "Medium", pillar="security", domain="ram",
                     account=account, findingType="role-cross-account-trust",
-                    title=f"RAMロールが外部アカウントからassume可能: {name}",
+                    title=f"RAMロールが外部アカウントからassume可能: {name}" + ("(管理者権限)" if is_admin else ""),
                     scope=f"{account_label} / role {name}",
                     evidence=f"raw/{scope + '/' if scope else ''}ram/roles.json → 信頼先に外部UID "
                              f"{', '.join(external_accounts[:3])}",
-                    current="信頼ポリシーが現アカウント以外のRAMプリンシパルを許可",
+                    current=f"信頼ポリシーが現アカウント以外のRAMプリンシパルを許可{priv_note}",
                     expected="外部信頼は意図した相手のみ。ExternalId等の条件で保護",
                     gap="外部アカウントがこのロールを引き受け可能(意図的パートナー連携なら受容)",
                     risk="外部/委任先の侵害が波及。管理者権限付きなら影響大",
@@ -990,18 +1001,32 @@ class Triage:
                 anonymous = True
         return {"service": services, "accounts": accounts, "anonymous": anonymous}
 
-    def _role_has_admin(self, scope: str, role_name: str) -> bool | None:
-        """True/False if the role's attached policies are known, else None
-        (per-role policies were not collected — --include-ram-user-detail off)."""
+    def _role_privilege(self, scope: str, role_name: str) -> str | None:
+        """Classify a role's attached policies: "admin" (AdministratorAccess),
+        "broad" (some *FullAccess, e.g. AliyunOSSFullAccess), or "scoped".
+        None when the policies were not collected (--include-ram-user-detail off)
+        — so callers can stay conservative instead of assuming clean. Only
+        AdministratorAccess is treated as account-takeover admin (a broad
+        service FullAccess is serious but not full account control)."""
         data = self.ev.data(scope, f"ram/policies-for-role/{role_name}")
         if data is None:
             return None
-        policies = _as_list(_dig(data, "Policies", "Policy"))
-        for p in policies:
-            pname = p.get("PolicyName") if isinstance(p, dict) else None
-            if isinstance(pname, str) and (pname == "AdministratorAccess" or pname.endswith("FullAccess")):
-                return True
-        return False
+        names = [p.get("PolicyName") for p in _as_list(_dig(data, "Policies", "Policy"))
+                 if isinstance(p, dict)]
+        names = [n for n in names if isinstance(n, str)]
+        if any(n == "AdministratorAccess" for n in names):
+            return "admin"
+        if any(n.endswith("FullAccess") for n in names):
+            return "broad"
+        return "scoped"
+
+    @staticmethod
+    def _arn_account(arn: str) -> str:
+        """Extract the numeric account UID from a RAM principal ARN
+        (acs:ram::<uid>:root / :user/x / :role/y), else "". Exact segment match
+        avoids treating one UID as another's substring."""
+        m = re.search(r"acs:ram::(\d+):", arn) if isinstance(arn, str) else None
+        return m.group(1) if m else ""
 
     def detect_custom_policies(self, scope: str, account_label: str) -> None:
         """Custom RAM policies that grant Action:* on Resource:* are shadow-admin

@@ -3,6 +3,25 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.9.0] - 2026-07-03 — RAM ロール権限分析(CIEM / attack path)
+
+### Added
+- **カスタムポリシーのワイルドカード管理者検出**: コレクタが `--include-ram-user-detail`
+  時に各カスタムポリシーの `GetPolicy`(読み取り専用、`--max-custom-policies`、identifierガード)
+  を収集。トリアージは `Action:*` かつ `Resource:*` の Allow を持つカスタムポリシーを
+  「実質管理者権限(shadow admin)」として RAM High で検出(ポリシー名では分からない過剰権限)。
+
+- **コレクタ: `ListRoles`(信頼ポリシー同梱)を常時収集**し、`--include-ram-user-detail`
+  時に各ロールの `ListPoliciesForRole`(付与権限)を展開(`--max-ram-roles`、identifierガード)。
+- **トリアージ: CIEM(entitlement)分析** — 信頼(誰がassume可能)× 権限(何ができる):
+  - 任意プリンシパル(`Principal:*` / `RAM:["*"]`)からassume可能なロール → RAM High
+    (付与ポリシーが管理者権限なら Critical)。
+  - **ECS からassume可能かつ管理者/広範FullAccess のインスタンスロール → RAM High**。
+    さらに**同一アカウントに公網到達可能なECS(reachable-public SG)が存在すると AP-1 として
+    相互リンクし Critical へ自動エスカレーション**(公開ワークロード→ロール→乗っ取り)。
+  - 現アカウント以外を信頼するロール(外部/クロスアカウント trust)→ RAM Medium(要確認)。
+  - 信頼ポリシーは JSON文字列/dict 両対応、`Service`/`RAM`/`Federated`/`*` を解釈。
+
 ## [1.8.0] - 2026-07-03 — KMS 鍵ポスチャ(コレクタ + トリアージ)
 
 ### Added
@@ -17,7 +36,12 @@
 
 ## [Unreleased] - トリアージ強化ラウンド(改善→Push反復)
 
-### Added
+### Added (収集済み証跡の追加活用)
+- **カスタムイメージの他アカウント共有**(`IsSelfShared=true`)を EXPOSURE Medium で検出
+  (public=High より狭いが、焼き込まれた資格情報/ソースが共有先に渡る=AP-7)。
+- **ActionTrail の部分イベント捕捉**(`EventRW≠All`、フィールドが存在する場合のみ)を
+  AUDIT Low で検出(Read または Write の一方が監査から漏れる)。
+
 - **監査ログ配信先の公開 = Critical toxic combination**: 有効な ActionTrail が
   配信する OSS バケットが、detect_oss で公開判定されたバケットと一致する場合、
   「監査ログが第三者に読める(public-read-writeなら消去・改ざんも可)」を Critical で

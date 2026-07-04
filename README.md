@@ -34,6 +34,20 @@ git clone https://github.com/ghyuhei/alibaba-cloud-config-assessment.git \
 
 トリアージは単なるルール一致ではなく**到達可能性でseverityを補正する**: 安全组 `0.0.0.0/0` はアタッチ先の公網IP保有で昇格/降格し、DBの `0.0.0.0/0` ホワイトリストはエンドポイント種別(Internet/Intranet)とRedis免密で重み付けする。到達性の証跡が無い場合は**降格せず保守側(fail closed)**に倒す。CIでは `--fail-on critical|high` で終了コードゲートにできる。
 
+### 自動トリアージが決定論的に検出するもの（`triage_findings.py`）
+
+| 領域 | 検出（findingType） |
+| --- | --- |
+| 外部公開 | OSS `public-read-write`/`public-read`/匿名bucket policy(BPA優先順位を考慮)、安全组 `0.0.0.0/0`(公網IP保有インスタンスへのアタッチで昇格)、RDS/Redis `0.0.0.0/0` ホワイトリスト(エンドポイント種別+Redis免密で重み付け)、internet向けLB、公開/他アカウント共有カスタムイメージ、公網IP露出面インベントリ |
+| アイデンティティ / CIEM | root AccessKey・root MFA未設定、`AdministratorAccess`×MFAなし(+長期AK)、未使用AK、弱パスワードポリシー・コンソールMFA未強制、**任意/ECS/外部からassume可能なロール(権限と突き合わせ)**、**ワイルドカード(`*:*`)カスタムポリシー** |
+| データ保護 | 未暗号化ディスク、RDS TDE無効、**KMS 鍵の削除予定/自動ローテーション無効**、公開バケットのバージョニング/アクセスログ欠如 |
+| 監査・検知 | ActionTrail 欠落/組織trail不在/全リージョン非対応/部分イベント、**監査ログ配信先バケットの公開(Critical)**、Cloud Config ルール/集約なし |
+| 統制 | Control Policy 未有効、委任管理不在、root実行 |
+| attack path | AP-1(公開ECS→インスタンスロール→乗っ取り)、AP-2(公開LB→内部DB)、AP-3(漏えいAK→MFAなし→管理権限)、AP-5(公開OSS×監査欠落)、AP-8(管理/委任アカウント→RD全体)を `relatedTo` で相互リンク・自動エスカレーション |
+| 網羅性 / コスト | coverageGaps → `EVIDENCE-*`(未取得を「問題なし」にしない)、アイドルEIP/ディスク/停止課金ECS → `COST-*` |
+
+到達性・意図・機微度など判断が要る領域(ACK public API server、ACR public repo、API Gateway 無認証等、正式なread-only API名の確認が要るもの)は Claude が証跡+`references/` で評価して補完する。**確認できないAPIは `要API Explorer確認` と明記し、事実として断定しない。**
+
 ---
 
 ## 使い方（クイックスタート）

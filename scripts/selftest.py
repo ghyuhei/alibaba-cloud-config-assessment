@@ -467,6 +467,29 @@ def test_collector() -> None:
           all(len(c["cmd"]) < 3 or c["cmd"][2].startswith(("Describe", "List", "Get", "Query", "Head")) for c in cmds))
     notes = " ".join(str(c.get("note", "")) for c in manifest["commands"])
     check("dry-run: per-CMK DescribeKey planned (KMS rotation/state)", "DescribeKey per CMK" in notes)
+    check("registry: ListRoles collected (trust for attack-path analysis)",
+          any(s["action"] == "ListRoles" for s in ce.ACCOUNT_GLOBAL_STEPS))
+    colr = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-role-"),
+                                       "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
+    colr.save("raw/ram/roles.json", {"data": {"Roles": {"Role": [
+        {"RoleName": "ok-role"}, {"RoleName": "-bad flag"}]}}})
+    seen_roles: list = []
+    colr.run_aliyun = lambda label, *a, **k: (seen_roles.append(label), {})[1]  # type: ignore[method-assign]
+    colr._expand_ram_roles()
+    check("collector: ListPoliciesForRole only for safe RoleNames",
+          seen_roles == ["ram/policies-for-role/ok-role"])
+    check("collector: unsafe RoleName -> coverage gap",
+          any(g.get("reason") == "invalid-role-name" for g in colr.coverage_gaps))
+    colp = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-pol-"),
+                                       "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
+    colp.save("raw/ram/policies-custom.json", {"data": {"Policies": {"Policy": [
+        {"PolicyName": "ok-pol"}, {"PolicyName": "bad name!"}]}}})
+    seen_pol: list = []
+    colp.run_aliyun = lambda label, *a, **k: (seen_pol.append((label, a)), {})[1]  # type: ignore[method-assign]
+    colp._expand_custom_policies()
+    check("collector: GetPolicy(Custom) only for safe PolicyNames + correct params",
+          seen_pol == [("ram/policy-doc/ok-pol", ("ram", "GetPolicy",
+                                                  {"PolicyType": "Custom", "PolicyName": "ok-pol"}))])
     errs = json.loads((pathlib.Path(tmp) / "errors.json").read_text())
     check("dry-run: no errors recorded", errs == [])
     # KMS key-metadata expansion is read-only and identifier-guarded.
@@ -1145,9 +1168,10 @@ def _triage_fixture(root: pathlib.Path) -> None:
          "PublicIpAddress": {"IpAddress": []},
          "SecurityGroupIds": {"SecurityGroupId": ["sg-allports"]}},
     ]}})
-    # Custom images: one public (High), one private (clean).
+    # Custom images: public (High), cross-account shared (Medium), private (clean).
     rpc("ecs/images/ap-southeast-1", {"Images": {"Image": [
         {"ImageId": "m-pub", "ImageName": "golden-app", "IsPublic": True},
+        {"ImageId": "m-shared", "ImageName": "partner", "IsPublic": False, "IsSelfShared": True},
         {"ImageId": "m-priv", "ImageName": "internal", "IsPublic": False}]}})
     # Load balancers: one internet-facing (Low; feeds AP-2 link), one intranet.
     rpc("slb/load-balancers/ap-southeast-1", {"LoadBalancers": {"LoadBalancer": [
@@ -1220,6 +1244,33 @@ def _triage_fixture(root: pathlib.Path) -> None:
     rpc("ram/access-keys/bob", {"AccessKeys": {"AccessKey": []}})
     rpc("ram/access-keys/carol", {"AccessKeys": {"AccessKey": [
         {"AccessKeyId": "LTAI-c", "Status": "Active", "CreateDate": "2021-06-15T00:00:00Z"}]}})
+    # RAM roles (CIEM / attack path). Trust doc is a JSON string, as the API returns.
+    def trust(principal):
+        return json.dumps({"Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole",
+                                          "Principal": principal}], "Version": "1"})
+    rpc("ram/roles", {"Roles": {"Role": [
+        {"RoleName": "r-anyone", "AssumeRolePolicyDocument": trust({"RAM": ["*"]})},
+        {"RoleName": "r-anyone-scoped", "AssumeRolePolicyDocument": trust({"RAM": ["*"]})},
+        {"RoleName": "r-ecs-admin", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})},
+        {"RoleName": "r-ecs-broad", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})},
+        {"RoleName": "r-ext", "AssumeRolePolicyDocument": trust({"RAM": ["acs:ram::9999888877776666:root"]})},
+        {"RoleName": "r-clean", "AssumeRolePolicyDocument": trust({"Service": ["ecs.aliyuncs.com"]})}]}})
+    rpc("ram/policies-for-role/r-anyone-scoped", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunECSReadOnlyAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-role/r-ecs-admin", {"Policies": {"Policy": [
+        {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-role/r-ecs-broad", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunOSSFullAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-role/r-clean", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunOSSReadOnlyAccess", "PolicyType": "System"}]}})
+    # Custom policies: one wildcard-admin (High), one scoped (clean).
+    rpc("ram/policies-custom", {"Policies": {"Policy": [
+        {"PolicyName": "shadow-admin"}, {"PolicyName": "scoped-oss"}]}})
+    rpc("ram/policy-doc/shadow-admin", {"DefaultPolicyVersion": {"PolicyDocument": json.dumps(
+        {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}], "Version": "1"})}})
+    rpc("ram/policy-doc/scoped-oss", {"DefaultPolicyVersion": {"PolicyDocument": json.dumps(
+        {"Statement": [{"Effect": "Allow", "Action": ["oss:GetObject"],
+                        "Resource": ["acs:oss:*:*:mybucket/*"]}], "Version": "1"})}})
     rpc("ram/password-policy", {"PasswordPolicy": {"MinimumPasswordLength": 6}})
     rpc("ram/security-preference", {"SecurityPreference": {
         "LoginProfilePreference": {"EnforceMFAForLogin": False}}})
@@ -1324,11 +1375,49 @@ def test_triage() -> None:
           and any("3 名" in f["title"] for f in by_type["unused-access-keys"]))
     check("triage: AP-3 admin-no-MFA <-> stale-AK cross-linked",
           by_type["admin-user-no-mfa"][0]["id"] in by_type["stale-access-keys"][0].get("relatedTo", []))
+    # CIEM / RAM role attack-path analysis (Rounds H + review fixes).
+    def role_sev(role_name):
+        return next((f["severity"] for f in findings
+                     if f.get("findingType", "").startswith(("role-", "ecs-role"))
+                     and f.get("scope", "").endswith(f"role {role_name}")), None)
+    check("triage: role trusting anyone(*), privilege unknown -> High", role_sev("r-anyone") == "High")
+    check("triage: role trusting anyone(*) but scoped -> Medium (not dropped)",
+          role_sev("r-anyone-scoped") == "Medium")
+    check("triage: ECS-assumable ADMIN role -> escalated Critical via AP-1 + SG link",
+          role_sev("r-ecs-admin") == "Critical"
+          and any("r-ecs-admin" in f.get("scope", "") and f.get("relatedTo") and "AP-1" in f.get("risk", "")
+                  for f in by_type.get("ecs-role-admin", [])))
+    check("triage: ECS-assumable BROAD (*FullAccess) role -> Medium, NOT escalated to Critical",
+          role_sev("r-ecs-broad") == "Medium"
+          and not any("ap-1" in f.get("tags", []) for f in by_type.get("ecs-role-broad", [])))
+    check("triage: role trusting external account -> Medium",
+          sev("role-cross-account-trust") == ["Medium"])
+    check("triage: _arn_account exact UID (no substring false match)",
+          tf.Triage._arn_account("acs:ram::1234567890123456:root") == "1234567890123456"
+          and tf.Triage._arn_account("nonsense") == "")
+    check("triage: wildcard-admin custom policy -> High (scoped policy clean)",
+          sev("custom-policy-wildcard-admin") == ["High"]
+          and any("shadow-admin" in f.get("scope", "") for f in by_type["custom-policy-wildcard-admin"])
+          and not any("scoped-oss" in f.get("scope", "") for f in by_type["custom-policy-wildcard-admin"]))
+    check("triage: wildcard-admin matcher (Action:* Resource:* only)",
+          tf.Triage._policy_is_wildcard_admin({"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]})
+          and not tf.Triage._policy_is_wildcard_admin(
+              {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": ["acs:oss:*:*:b/*"]}]}))
+    check("triage: scoped ECS role (read-only) not flagged",
+          not any("r-clean" in f.get("scope", "") for f in findings))
+    check("triage: trust parser handles string vs dict + wildcard RAM",
+          tf.Triage._trust_principals(tf.Triage._parse_trust(
+              '{"Statement":[{"Effect":"Allow","Principal":"*"}]}'))["anonymous"]
+          and tf.Triage._trust_principals({"Statement": [{"Effect": "Allow",
+              "Principal": {"Service": ["ecs.aliyuncs.com"]}}]})["service"] == ["ecs.aliyuncs.com"])
     check("triage: weak password policy -> Medium", sev("weak-password-policy") == ["Medium"])
     check("triage: console MFA not enforced -> Medium", sev("console-mfa-not-enforced") == ["Medium"])
     check("triage: public custom image -> High, private image clean",
           sev("custom-image-public") == ["High"]
           and not any("m-priv" in f["title"] for f in by_type["custom-image-public"]))
+    check("triage: cross-account shared image -> Medium (private not flagged)",
+          sev("custom-image-shared") == ["Medium"]
+          and any("m-shared" in f.get("scope", "") for f in by_type["custom-image-shared"]))
     check("triage: unencrypted disks aggregated -> one Medium (encrypted excluded)",
           sev("disk-unencrypted") == ["Medium"]
           and any("2 本" in f["title"] and "d-enc" not in f.get("evidence", "")
@@ -1532,7 +1621,7 @@ def test_triage() -> None:
     (at / "raw/actiontrail/trails/ap-southeast-1.json").write_text(json.dumps({
         "ok": True, "data": {"TrailList": [
             {"Name": "org-trail", "Status": "Enable", "TrailRegion": "cn-hangzhou",
-             "OssBucketName": "audit-logs"}]}}), encoding="utf-8")
+             "EventRW": "Write", "OssBucketName": "audit-logs"}]}}), encoding="utf-8")
     at_doc = tf.build_findings(at)
     at_types = {f.get("findingType"): f for f in at_doc["findings"]}
     check("triage: audit log delivered to public bucket -> Critical toxic combo",
@@ -1543,6 +1632,8 @@ def test_triage() -> None:
           in at_types["audit-log-bucket-public"].get("relatedTo", []))
     check("triage: trail not TrailRegion=All -> Medium coverage finding",
           at_types.get("actiontrail-not-all-region", {}).get("severity") == "Medium")
+    check("triage: trail EventRW!=All -> Low partial-events finding",
+          at_types.get("actiontrail-partial-events", {}).get("severity") == "Low")
 
     # Same trail but bucket is private and TrailRegion=All -> no audit findings.
     at2 = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-at2-"))

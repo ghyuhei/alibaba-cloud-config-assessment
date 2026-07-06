@@ -3,6 +3,17 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.9.2] - 2026-07-07 — ActionTrail 解析の誤検知修正(TrailList ラッパー形状)
+
+### Fixed
+- **`DescribeTrails` が `{"TrailList": {"Trail": [...]}}` のラッパー形状を返した場合に、
+  設定済みアカウントを「有効trailなし」と誤検知しうる問題を修正**。従来は
+  `_as_list(TrailList) or _as_list(TrailList.Trail)` の順序評価により、ラッパーの
+  dict 自体を Status を持たない偽の trail として1件包み込み、`actiontrail-missing`
+  (High)+ AP-5 エスカレーションを誤って発火させる恐れがあった。`_as_list` の前に
+  `Trail` をアンラップし、dict のみを trail として扱うよう修正。回帰テスト追加
+  (selftest 369→370 checks)。売れる品質の要件である「狼少年を出さない」を担保。
+
 ## [1.9.1] - 2026-07-06 — 信頼ポリシー解析の盲点修正(Service: "*")
 
 ### Fixed

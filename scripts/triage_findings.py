@@ -1529,7 +1529,14 @@ class Triage:
         rec = self.ev.record(scope, f"actiontrail/trails/{regions[0]}")
         if not isinstance(rec, dict) or rec.get("ok") is not True:
             return  # a failed/absent read is handled as a coverage gap, not "clean"
-        trails = _as_list(_dig(rec.get("data"), "TrailList")) or _as_list(_dig(rec.get("data"), "TrailList", "Trail"))
+        # DescribeTrails returns TrailList as a direct array; guard the alternate
+        # {"TrailList": {"Trail": [...]}} wrapper too. Unwrap BEFORE _as_list so we
+        # never wrap the container dict itself as a bogus (Status-less) trail —
+        # that would misread a configured account as "no audit trail".
+        raw_trails = _dig(rec.get("data"), "TrailList")
+        if isinstance(raw_trails, dict) and "Trail" in raw_trails:
+            raw_trails = raw_trails.get("Trail")
+        trails = [t for t in _as_list(raw_trails) if isinstance(t, dict)]
         active = [t for t in trails if isinstance(t, dict)
                   and str(t.get("Status", "")).lower() in ("enable", "enabled", "true")]
         if not trails or not active:

@@ -1666,6 +1666,22 @@ def test_triage() -> None:
           and "actiontrail-not-all-region" not in at2_types
           and "actiontrail-missing" not in at2_types)
 
+    # Alternate {"TrailList": {"Trail": [...]}} wrapper shape: an active trail is
+    # still recognised (no false "actiontrail-missing"), and its coverage fields
+    # are still read (TrailRegion!=All -> Medium).
+    at3 = pathlib.Path(tempfile.mkdtemp(prefix="ali-triage-at3-"))
+    (at3 / "raw/actiontrail/trails").mkdir(parents=True)
+    (at3 / "manifest.json").write_text(json.dumps({
+        "regions": ["ap-southeast-1"], "assessedAccountId": "1"}), encoding="utf-8")
+    (at3 / "raw/actiontrail/trails/ap-southeast-1.json").write_text(json.dumps({
+        "ok": True, "data": {"TrailList": {"Trail": [
+            {"Name": "t", "Status": "Enable", "TrailRegion": "cn-hangzhou"}]}}}),
+        encoding="utf-8")
+    at3_types = {f.get("findingType") for f in tf.build_findings(at3)["findings"]}
+    check("triage: TrailList{Trail:[...]} wrapper -> active trail recognised (no false-missing)",
+          "actiontrail-missing" not in at3_types
+          and "actiontrail-not-all-region" in at3_types)
+
 
 def main() -> int:
     print("== render_report ==")

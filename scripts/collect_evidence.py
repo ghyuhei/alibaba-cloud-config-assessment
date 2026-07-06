@@ -921,6 +921,9 @@ class Collector:
                 })
                 continue
             self.run_aliyun(f"ram/policies-for-group/{name}", "ram", "ListPoliciesForGroup", {"GroupName": name})
+            # Membership too: a group grant only bites through its members. Needed
+            # to correlate an admin group with members lacking MFA (AP-3).
+            self.run_aliyun(f"ram/users-for-group/{name}", "ram", "ListUsersForGroup", {"GroupName": name})
 
     def _expand_custom_policies(self) -> None:
         """Fetch each CUSTOM policy document (GetPolicy). ListPolicies returns

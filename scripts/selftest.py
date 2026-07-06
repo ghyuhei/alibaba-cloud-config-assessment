@@ -487,11 +487,14 @@ def test_collector() -> None:
     seen_groups: list = []
     colg.run_aliyun = lambda label, *a, **k: (seen_groups.append((label, a)), {})[1]  # type: ignore[method-assign]
     colg._expand_ram_groups()
-    check("collector: ListPoliciesForGroup only for safe GroupNames + correct params",
+    check("collector: ListPoliciesForGroup + ListUsersForGroup only for safe GroupNames + correct params",
           seen_groups == [("ram/policies-for-group/ok-group",
-                           ("ram", "ListPoliciesForGroup", {"GroupName": "ok-group"}))])
-    check("collector: unsafe GroupName -> coverage gap",
-          any(g.get("reason") == "invalid-group-name" for g in colg.coverage_gaps))
+                           ("ram", "ListPoliciesForGroup", {"GroupName": "ok-group"})),
+                          ("ram/users-for-group/ok-group",
+                           ("ram", "ListUsersForGroup", {"GroupName": "ok-group"}))])
+    check("collector: unsafe GroupName -> no group calls, coverage gap",
+          not any("bad group" in lbl for lbl, _ in seen_groups)
+          and any(g.get("reason") == "invalid-group-name" for g in colg.coverage_gaps))
     colp = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-pol-"),
                                        "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
     colp.save("raw/ram/policies-custom.json", {"data": {"Policies": {"Policy": [
@@ -1295,6 +1298,11 @@ def _triage_fixture(root: pathlib.Path) -> None:
         {"PolicyName": "AliyunOSSFullAccess", "PolicyType": "System"}]}})
     rpc("ram/policies-for-group/g-readers", {"Policies": {"Policy": [
         {"PolicyName": "AliyunECSReadOnlyAccess", "PolicyType": "System"}]}})
+    # Admin-group membership (AP-3 via group): bob has virtual MFA (protected),
+    # dave/erin do not -> 2 single-factor admins reachable only through the group.
+    rpc("ram/users-for-group/g-admins", {"Users": {"User": [
+        {"UserName": "bob"}, {"UserName": "dave"}, {"UserName": "erin"}]}})
+    rpc("ram/users-for-group/g-storage", {"Users": {"User": [{"UserName": "dave"}]}})
     rpc("ram/password-policy", {"PasswordPolicy": {"MinimumPasswordLength": 6}})
     rpc("ram/security-preference", {"SecurityPreference": {
         "LoginProfilePreference": {"EnforceMFAForLogin": False}}})
@@ -1424,6 +1432,17 @@ def test_triage() -> None:
           and any("g-storage" in f.get("scope", "") for f in by_type.get("group-broad", [])))
     check("triage: scoped RAM group not flagged (no false positive)",
           not any("g-readers" in f.get("scope", "") for f in findings))
+    check("triage: admin-group members without virtual MFA -> High (AP-3 via group)",
+          sev("admin-group-member-no-mfa") == ["High"]
+          and by_type["admin-group-member-no-mfa"][0]["title"].startswith("管理者グループ g-admins")
+          and "2 名" in by_type["admin-group-member-no-mfa"][0]["title"])
+    check("triage: admin-group-member-no-mfa excludes MFA-bound member, linked to group",
+          "bob" not in by_type["admin-group-member-no-mfa"][0].get("scope", "")
+          and "dave" in by_type["admin-group-member-no-mfa"][0].get("scope", "")
+          and by_type["group-admin"][0]["id"]
+          in by_type["admin-group-member-no-mfa"][0].get("relatedTo", []))
+    check("triage: broad (non-admin) group does NOT trigger member-MFA finding",
+          all("g-storage" not in f.get("scope", "") for f in by_type.get("admin-group-member-no-mfa", [])))
     check("triage: _arn_account exact UID (no substring false match)",
           tf.Triage._arn_account("acs:ram::1234567890123456:root") == "1234567890123456"
           and tf.Triage._arn_account("nonsense") == "")

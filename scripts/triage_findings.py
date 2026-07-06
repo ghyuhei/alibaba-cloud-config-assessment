@@ -1091,6 +1091,7 @@ class Triage:
         policies (ListPoliciesForGroup via --include-ram-user-detail); absent that
         the group is skipped (not asserted clean)."""
         account = self._account(scope, account_label)
+        mfa_bound = self._virtual_mfa_bound(scope)
         for group in _as_list(_dig(self.ev.data(scope, "ram/groups"), "Groups", "Group")):
             if not isinstance(group, dict) or not group.get("GroupName"):
                 continue
@@ -1099,7 +1100,7 @@ class Triage:
             if level not in ("admin", "broad"):
                 continue  # None (not collected) or "scoped" -> nothing to flag
             is_admin = level == "admin"
-            self.fb.add(
+            group_fid = self.fb.add(
                 "RAM", severity="High" if is_admin else "Medium", pillar="security", domain="ram",
                 account=account,
                 findingType="group-admin" if is_admin else "group-broad",
@@ -1123,6 +1124,46 @@ class Triage:
                 confidence="High", externalExposure=False,
                 tags=["ciem", "ram-group"] + (["admin"] if is_admin else []),
             )
+            if is_admin:
+                self._flag_admin_group_members_no_mfa(scope, account, account_label,
+                                                      name, group_fid, mfa_bound)
+
+    def _flag_admin_group_members_no_mfa(self, scope: str, account: str | None, account_label: str,
+                                         group_name: str, group_fid: str, mfa_bound: set[str]) -> None:
+        """AP-3 via group: members of an ADMIN group who have no virtual MFA are
+        single-factor administrators — a path detect_ram_users misses because the
+        admin comes from group membership, not a directly-attached policy. Fires
+        only when membership is actually collected (ListUsersForGroup); absent
+        that, the group finding already stands on its own."""
+        members_data = self.ev.data(scope, f"ram/users-for-group/{group_name}")
+        if members_data is None:
+            return  # membership not collected -> don't assert anything about it
+        members = [str(u["UserName"]) for u in _as_list(_dig(members_data, "Users", "User"))
+                   if isinstance(u, dict) and u.get("UserName")]
+        unprotected = [m for m in members if m not in mfa_bound]
+        if not unprotected:
+            return
+        examples = ", ".join(unprotected[:5]) + ("…" if len(unprotected) > 5 else "")
+        fid = self.fb.add(
+            "RAM", severity="High", pillar="security", domain="ram",
+            account=account, findingType="admin-group-member-no-mfa",
+            title=f"管理者グループ {group_name} のメンバー {len(unprotected)} 名に仮想MFAの証跡なし",
+            scope=f"{account_label} / group {group_name} → {examples}",
+            evidence=f"raw/{scope + '/' if scope else ''}ram/users-for-group/{group_name}.json + "
+                     "ram/virtual-mfa-devices.json の突き合わせ",
+            current=f"AdministratorAccess を継承する管理者グループ {group_name} のメンバーのうち "
+                    f"{len(unprotected)} 名が仮想MFAデバイス未バインド。",
+            expected="管理者権限を継承するユーザーはMFA必須。常設Adminを減らしロール昇格へ",
+            gap="グループ経由で管理者権限を持つユーザーが単一要素で全権を行使できる"
+                "(直接付与ではないため見落とされやすい)",
+            risk="資格情報漏えい/フィッシング1回でアカウント全体を掌握される(AP-3、グループ継承経路)",
+            priorityReason="管理者相当かつMFAなし。直接付与の穴と同じ危険度だが検出されにくい。",
+            remediation="対象メンバーにMFAをバインド。またはグループの管理者権限を外し個別最小権限へ。",
+            validation="ListVirtualMFADevices に当該メンバーがバインド済み、または管理者グループから除外",
+            confidence="Medium",  # U2F/パスキーは ListVirtualMFADevices に現れない
+            externalExposure=False, tags=["ram", "mfa", "admin", "ram-group"],
+        )
+        self._link(fid, group_fid)
 
     @staticmethod
     def _policy_is_wildcard_admin(document: Any) -> bool:
@@ -1137,6 +1178,14 @@ class Triage:
                 return True
         return False
 
+    def _virtual_mfa_bound(self, scope: str) -> set[str]:
+        """UserNames that have a VIRTUAL MFA device bound (ListVirtualMFADevices).
+        NOTE: U2F/passkey MFA does not appear here, so absence is 'no virtual-MFA
+        evidence', not proof of no MFA — callers stay at Medium confidence."""
+        return {name for d in _as_list(_dig(self.ev.data(scope, "ram/virtual-mfa-devices"),
+                                            "VirtualMFADevices", "VirtualMFADevice"))
+                if isinstance(d, dict) and isinstance(name := _dig(d, "User", "UserName"), str)}
+
     def detect_ram_users(self, scope: str, account_label: str) -> None:
         """AP-3: AdministratorAccess user without MFA (+ active AK) and stale
         active AccessKeys. Uses the per-user detail collected with
@@ -1146,9 +1195,7 @@ class Triage:
                  if isinstance(u, dict) and u.get("UserName")]
         if not users:
             return
-        mfa_bound = {name for d in _as_list(_dig(self.ev.data(scope, "ram/virtual-mfa-devices"),
-                                                 "VirtualMFADevices", "VirtualMFADevice"))
-                     if isinstance(d, dict) and isinstance(name := _dig(d, "User", "UserName"), str)}
+        mfa_bound = self._virtual_mfa_bound(scope)
         admins_no_mfa: list[str] = []
         admins_no_mfa_with_ak: list[str] = []
         stale_keys: list[tuple[str, int]] = []

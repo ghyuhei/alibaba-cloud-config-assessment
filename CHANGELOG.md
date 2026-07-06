@@ -3,6 +3,20 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.11.0] - 2026-07-07 — 管理者グループのMFA相関(AP-3 グループ継承経路)
+
+### Added
+- **管理者グループのメンバーで仮想MFA未バインドを検出**。従来 `admin-user-no-mfa` は
+  ユーザーに**直接付与**された `AdministratorAccess` しか見ておらず、**グループ経由で
+  管理者を継承するユーザー**のMFA欠如は盲点だった。コレクタは各グループの
+  `ListUsersForGroup`(読み取り専用)も収集し、トリアージは管理者グループ(v1.10.0で検出)の
+  メンバーを `ram/virtual-mfa-devices` と突き合わせ、仮想MFA未バインドのメンバーを
+  **RAM High**(`admin-group-member-no-mfa`、group-admin 所見にリンク)として検出。
+  MFAバインド済みメンバーは除外(誤検知なし)、広範グループ(非admin)では発火しない。
+  仮想MFAの証跡ベースのため confidence=Medium(U2F/パスキーは ListVirtualMFADevices に
+  現れない)。MFA相関ロジックを共有ヘルパ `_virtual_mfa_bound` に集約。回帰テスト3件追加
+  (selftest 376→379 checks)。
+
 ## [1.10.0] - 2026-07-07 — RAM グループの権限波及検出(CIEM blast-radius)
 
 ### Added

@@ -480,6 +480,18 @@ def test_collector() -> None:
           seen_roles == ["ram/policies-for-role/ok-role"])
     check("collector: unsafe RoleName -> coverage gap",
           any(g.get("reason") == "invalid-role-name" for g in colr.coverage_gaps))
+    colg = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-grp-"),
+                                       "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
+    colg.save("raw/ram/groups.json", {"data": {"Groups": {"Group": [
+        {"GroupName": "ok-group"}, {"GroupName": "bad group!"}]}}})
+    seen_groups: list = []
+    colg.run_aliyun = lambda label, *a, **k: (seen_groups.append((label, a)), {})[1]  # type: ignore[method-assign]
+    colg._expand_ram_groups()
+    check("collector: ListPoliciesForGroup only for safe GroupNames + correct params",
+          seen_groups == [("ram/policies-for-group/ok-group",
+                           ("ram", "ListPoliciesForGroup", {"GroupName": "ok-group"}))])
+    check("collector: unsafe GroupName -> coverage gap",
+          any(g.get("reason") == "invalid-group-name" for g in colg.coverage_gaps))
     colp = ce.Collector(ce.parse_args(["--out", tempfile.mkdtemp(prefix="ali-pol-"),
                                        "--regions", "cn-hangzhou", "--include-ram-user-detail"]))
     colp.save("raw/ram/policies-custom.json", {"data": {"Policies": {"Policy": [
@@ -504,6 +516,8 @@ def test_collector() -> None:
           any(g.get("reason") == "invalid-kms-key-id" for g in colk.coverage_gaps))
     check("collector: --max-kms-keys validated", isinstance(ce.parse_args(
         ["--out", tempfile.mkdtemp(), "--max-kms-keys", "5"]).max_kms_keys, int))
+    check("collector: --max-ram-groups validated", ce.parse_args(
+        ["--out", tempfile.mkdtemp(), "--max-ram-groups", "7"]).max_ram_groups == 7)
 
 
 def test_report_dom() -> None:
@@ -1271,6 +1285,16 @@ def _triage_fixture(root: pathlib.Path) -> None:
     rpc("ram/policy-doc/scoped-oss", {"DefaultPolicyVersion": {"PolicyDocument": json.dumps(
         {"Statement": [{"Effect": "Allow", "Action": ["oss:GetObject"],
                         "Resource": ["acs:oss:*:*:mybucket/*"]}], "Version": "1"})}})
+    # RAM groups (CIEM blast-radius): one admin group (High), one broad *FullAccess
+    # group (Medium), one scoped group (clean / not flagged).
+    rpc("ram/groups", {"Groups": {"Group": [
+        {"GroupName": "g-admins"}, {"GroupName": "g-storage"}, {"GroupName": "g-readers"}]}})
+    rpc("ram/policies-for-group/g-admins", {"Policies": {"Policy": [
+        {"PolicyName": "AdministratorAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-group/g-storage", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunOSSFullAccess", "PolicyType": "System"}]}})
+    rpc("ram/policies-for-group/g-readers", {"Policies": {"Policy": [
+        {"PolicyName": "AliyunECSReadOnlyAccess", "PolicyType": "System"}]}})
     rpc("ram/password-policy", {"PasswordPolicy": {"MinimumPasswordLength": 6}})
     rpc("ram/security-preference", {"SecurityPreference": {
         "LoginProfilePreference": {"EnforceMFAForLogin": False}}})
@@ -1392,6 +1416,14 @@ def test_triage() -> None:
           and not any("ap-1" in f.get("tags", []) for f in by_type.get("ecs-role-broad", [])))
     check("triage: role trusting external account -> Medium",
           sev("role-cross-account-trust") == ["Medium"])
+    check("triage: RAM group with AdministratorAccess -> High blast-radius finding",
+          sev("group-admin") == ["High"]
+          and any("g-admins" in f.get("scope", "") for f in by_type.get("group-admin", [])))
+    check("triage: RAM group with broad *FullAccess -> Medium (not admin)",
+          sev("group-broad") == ["Medium"]
+          and any("g-storage" in f.get("scope", "") for f in by_type.get("group-broad", [])))
+    check("triage: scoped RAM group not flagged (no false positive)",
+          not any("g-readers" in f.get("scope", "") for f in findings))
     check("triage: _arn_account exact UID (no substring false match)",
           tf.Triage._arn_account("acs:ram::1234567890123456:root") == "1234567890123456"
           and tf.Triage._arn_account("nonsense") == "")

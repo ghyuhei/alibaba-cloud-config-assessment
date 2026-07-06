@@ -1025,7 +1025,14 @@ class Triage:
         — so callers can stay conservative instead of assuming clean. Only
         AdministratorAccess is treated as account-takeover admin (a broad
         service FullAccess is serious but not full account control)."""
-        data = self.ev.data(scope, f"ram/policies-for-role/{role_name}")
+        return self._policies_privilege(self.ev.data(scope, f"ram/policies-for-role/{role_name}"))
+
+    @staticmethod
+    def _policies_privilege(data: Any) -> str | None:
+        """Classify an attached-policy list (ListPoliciesFor{Role,Group}) into
+        "admin" / "broad" / "scoped", or None when the list was not collected.
+        Shared by role (attack-path) and group (blast-radius) analysis so both
+        apply the identical AdministratorAccess-vs-*FullAccess distinction."""
         if data is None:
             return None
         names = [p.get("PolicyName") for p in _as_list(_dig(data, "Policies", "Policy"))
@@ -1076,6 +1083,46 @@ class Triage:
                     validation="当該カスタムポリシーに Action:* かつ Resource:* の Allow が無い",
                     confidence="High", externalExposure=False, tags=["ciem", "custom-policy", "wildcard"],
                 )
+
+    def detect_ram_groups(self, scope: str, account_label: str) -> None:
+        """CIEM blast-radius: a RAM GROUP directly attached AdministratorAccess (or
+        a broad *FullAccess) makes every member inherit that power — an over-grant
+        that hides one indirection away from the user list. Needs the attached
+        policies (ListPoliciesForGroup via --include-ram-user-detail); absent that
+        the group is skipped (not asserted clean)."""
+        account = self._account(scope, account_label)
+        for group in _as_list(_dig(self.ev.data(scope, "ram/groups"), "Groups", "Group")):
+            if not isinstance(group, dict) or not group.get("GroupName"):
+                continue
+            name = str(group["GroupName"])
+            level = self._policies_privilege(self.ev.data(scope, f"ram/policies-for-group/{name}"))
+            if level not in ("admin", "broad"):
+                continue  # None (not collected) or "scoped" -> nothing to flag
+            is_admin = level == "admin"
+            self.fb.add(
+                "RAM", severity="High" if is_admin else "Medium", pillar="security", domain="ram",
+                account=account,
+                findingType="group-admin" if is_admin else "group-broad",
+                title=(f"RAMグループが管理者権限(AdministratorAccess): {name}" if is_admin
+                       else f"RAMグループが広範権限(*FullAccess): {name}"),
+                scope=f"{account_label} / group {name}",
+                evidence=f"raw/{scope + '/' if scope else ''}ram/policies-for-group/{name}.json "
+                         f"→ {'AdministratorAccess' if is_admin else '*FullAccess'}",
+                current=f"グループ {name} に{'管理者' if is_admin else '広範(*FullAccess)'}ポリシーが直接付与",
+                expected="グループ権限は職務に最小化。管理者権限はグループ経由で配らず、"
+                         "個別付与+MFA+監査で限定",
+                gap="このグループの全メンバーが当該権限を継承する(メンバー追加で権限が自動拡大)",
+                risk=("メンバー全員が実質アカウント管理者。1人分の資格情報漏えいで全体掌握。"
+                      "グループは棚卸し漏れしやすく気付きにくい" if is_admin
+                      else "メンバー全員が当該サービスの広範な操作(データ持ち出し等)が可能"),
+                priorityReason=("管理者権限がグループ経由で拡散。メンバー構成を確認し即最小化。" if is_admin
+                                else "広範権限の共有。メンバーと用途を確認して絞る。"),
+                remediation="グループから管理者/広範ポリシーを外し、職務に応じた最小権限ポリシーへ。"
+                            "管理者が必要なメンバーには個別付与+MFAで限定し監査。",
+                validation="ListPoliciesForGroup に AdministratorAccess/広範FullAccess が無い",
+                confidence="High", externalExposure=False,
+                tags=["ciem", "ram-group"] + (["admin"] if is_admin else []),
+            )
 
     @staticmethod
     def _policy_is_wildcard_admin(document: Any) -> bool:
@@ -1834,6 +1881,7 @@ class Triage:
             self.detect_ram_users(scope, account_label)
             self.detect_ram_roles(scope, account_label)
             self.detect_custom_policies(scope, account_label)
+            self.detect_ram_groups(scope, account_label)
             self.detect_password_policy(scope, account_label)
             self.detect_security_preference(scope, account_label)
             self.detect_cloud_config(scope, account_label)

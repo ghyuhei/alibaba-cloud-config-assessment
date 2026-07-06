@@ -604,6 +604,7 @@ class Collector:
             self._expand_ram_users()
             self._expand_ram_roles()
             self._expand_custom_policies()
+            self._expand_ram_groups()
         elif self.args.include_ram_user_detail and is_management:
             self.commands.append({"note": "dynamic: per-user ListAccessKeys/ListPoliciesForUser "
                                           "(per account, bounded by --max-ram-users)"})
@@ -611,6 +612,8 @@ class Collector:
                                           "(entitlement/attack-path analysis; bounded by --max-ram-roles)"})
             self.commands.append({"note": "dynamic: per-custom-policy GetPolicy "
                                           "(wildcard-admin detection; bounded by --max-custom-policies)"})
+            self.commands.append({"note": "dynamic: per-group ListPoliciesForGroup "
+                                          "(admin-group blast-radius; bounded by --max-ram-groups)"})
 
         if not self.args.regions and is_management and not (self.args.dry_run and self.args.all_regions):
             self._warn_no_regions()
@@ -890,6 +893,34 @@ class Collector:
                 })
                 continue
             self.run_aliyun(f"ram/policies-for-role/{name}", "ram", "ListPoliciesForRole", {"RoleName": name})
+
+    def _expand_ram_groups(self) -> None:
+        """Per-group attached policies (ListPoliciesForGroup). ListGroups returns
+        names only; the attached policies are where an admin grant hides. A group
+        with AdministratorAccess makes EVERY member an admin — an over-privilege
+        that is easy to miss because it is one indirection away from the user."""
+        if not self.args.include_ram_user_detail:
+            return
+        groups = _as_list(_dig(self._load_raw("ram/groups"), "Groups", "Group"))
+        if len(groups) > self.args.max_ram_groups:
+            self.add_coverage_gap({
+                "label": "ram/groups-detail", "reason": "ram-group-limit",
+                "detail": f"{len(groups)} RAM groups; per-group attached-policy detail fetched for first "
+                          f"{self.args.max_ram_groups} only (raise --max-ram-groups). "
+                          "An admin-granting group beyond the limit would be MISSED.",
+            })
+        for group in groups[: self.args.max_ram_groups]:
+            name = group.get("GroupName") if isinstance(group, dict) else None
+            if not name:
+                continue
+            if not is_safe_identifier(name):
+                self.errors.append({"label": "ram/groups-detail", "error": f"skipped unsafe GroupName: {name!r}"})
+                self.add_coverage_gap({
+                    "label": "ram/groups-detail", "reason": "invalid-group-name",
+                    "detail": f"ListGroups returned an unusable GroupName {name!r}; that group's policies are unassessed.",
+                })
+                continue
+            self.run_aliyun(f"ram/policies-for-group/{name}", "ram", "ListPoliciesForGroup", {"GroupName": name})
 
     def _expand_custom_policies(self) -> None:
         """Fetch each CUSTOM policy document (GetPolicy). ListPolicies returns
@@ -1581,6 +1612,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Max RAM roles to fetch attached policies for (entitlement analysis).")
     p.add_argument("--max-custom-policies", type=int, default=200,
                    help="Max custom RAM policies to fetch documents for (wildcard-admin detection).")
+    p.add_argument("--max-ram-groups", type=int, default=200,
+                   help="Max RAM groups to fetch attached policies for (admin-group blast-radius).")
     p.add_argument("--max-folders", type=int, default=100)
     p.add_argument("--max-cp-targets", type=int, default=200,
                    help="Max folders/accounts to fetch Control Policy attachments for.")
@@ -1623,8 +1656,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--max-db-instances must be >= 1")
     if args.max_kms_keys < 1:
         p.error("--max-kms-keys must be >= 1")
-    for name in ("max_ram_users", "max_ram_roles", "max_custom_policies", "max_folders",
-                 "max_sg_attributes", "max_oss_buckets", "timeout"):
+    for name in ("max_ram_users", "max_ram_roles", "max_custom_policies", "max_ram_groups",
+                 "max_folders", "max_sg_attributes", "max_oss_buckets", "timeout"):
         if getattr(args, name) < 1:
             p.error(f"--{name.replace('_', '-')} must be >= 1")
     return args

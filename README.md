@@ -39,7 +39,7 @@ git clone https://github.com/ghyuhei/alibaba-cloud-config-assessment.git \
 | 領域 | 検出（findingType） |
 | --- | --- |
 | 外部公開 | OSS `public-read-write`/`public-read`/匿名bucket policy(BPA優先順位を考慮)、安全组 `0.0.0.0/0`(公網IP保有インスタンスへのアタッチで昇格)、RDS/Redis `0.0.0.0/0` ホワイトリスト(エンドポイント種別+Redis免密で重み付け)、internet向けLB、公開/他アカウント共有カスタムイメージ、公網IP露出面インベントリ |
-| アイデンティティ / CIEM | root AccessKey・root MFA未設定、`AdministratorAccess`×MFAなし(+長期AK)、未使用AK、弱パスワードポリシー・コンソールMFA未強制、**任意/ECS/外部からassume可能なロール(権限と突き合わせ)**、**ワイルドカード(`*:*`)カスタムポリシー** |
+| アイデンティティ / CIEM | root AccessKey・root MFA未設定、`AdministratorAccess`×MFAなし(+長期AK)、未使用AK、弱パスワードポリシー・コンソールMFA未強制、**任意/ECS/外部からassume可能なロール(権限と突き合わせ)**、**ワイルドカード(`*:*`)カスタムポリシー**、**管理者/広範権限が付いたRAMグループ(全メンバーに波及)** |
 | データ保護 | 未暗号化ディスク、RDS TDE無効、**KMS 鍵の削除予定/自動ローテーション無効**、公開バケットのバージョニング/アクセスログ欠如 |
 | 監査・検知 | ActionTrail 欠落/組織trail不在/全リージョン非対応/部分イベント、**監査ログ配信先バケットの公開(Critical)**、Cloud Config ルール/集約なし |
 | 統制 | Control Policy 未有効、委任管理不在、root実行 |

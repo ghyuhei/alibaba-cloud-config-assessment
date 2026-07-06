@@ -3,6 +3,19 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.10.0] - 2026-07-07 — RAM グループの権限波及検出(CIEM blast-radius)
+
+### Added
+- **RAM グループの管理者/広範権限検出**。コレクタは `--include-ram-user-detail` 時に
+  各グループの `ListPoliciesForGroup`(読み取り専用、`--max-ram-groups`(既定200)、
+  identifierガード、dry-run 計画にも明示)を展開。トリアージは
+  `AdministratorAccess` が付いたグループを **RAM High**(全メンバーが管理者を継承)、
+  広範な `*FullAccess` を **RAM Medium** として検出。ロールと同一の
+  「AdministratorAccess=管理者 / *FullAccess=広範」判定を共有ヘルパ `_policies_privilege`
+  に集約。scoped グループは誤検知しない。回帰テスト6件追加(selftest 370→376 checks)。
+  - 狙い: グループはユーザー一覧から1段離れており棚卸し漏れしやすい。管理者権限が
+    グループ経由で暗黙拡散する「blast-radius」を可視化する。
+
 ## [1.9.2] - 2026-07-07 — ActionTrail 解析の誤検知修正(TrailList ラッパー形状)
 
 ### Fixed

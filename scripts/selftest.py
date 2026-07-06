@@ -1418,6 +1418,11 @@ def test_triage() -> None:
               '{"Statement":[{"Effect":"Allow","Principal":"*"}]}'))["anonymous"]
           and tf.Triage._trust_principals({"Statement": [{"Effect": "Allow",
               "Principal": {"Service": ["ecs.aliyuncs.com"]}}]})["service"] == ["ecs.aliyuncs.com"])
+    check("triage: wildcard Service principal (*) -> anonymous (not a named service)",
+          tf.Triage._trust_principals({"Statement": [{"Effect": "Allow",
+              "Principal": {"Service": ["*"]}}]})["anonymous"] is True
+          and tf.Triage._trust_principals({"Statement": [{"Effect": "Allow",
+              "Principal": {"Service": ["*"]}}]})["service"] == [])
     check("triage: weak password policy -> Medium", sev("weak-password-policy") == ["Medium"])
     check("triage: console MFA not enforced -> Medium", sev("console-mfa-not-enforced") == ["Medium"])
     check("triage: public custom image -> High, private image clean",

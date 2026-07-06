@@ -3,6 +3,16 @@
 このプロジェクトのバージョニングは [Semantic Versioning](https://semver.org/lang/ja/) に準拠する。
 `schemaVersion`(findings.json の契約)とツールバージョン(`__version__`)は別管理。
 
+## [1.9.1] - 2026-07-06 — 信頼ポリシー解析の盲点修正(Service: "*")
+
+### Fixed
+- **`Service: ["*"]` の信頼ポリシーが「任意プリンシパルからassume可能」として
+  検出されない盲点を修正**。`_trust_principals` は `RAM:["*"]` / `Federated:["*"]` /
+  `Principal:"*"` は開放境界として扱っていたが、`Service` 配下の裸の `"*"` を通常の
+  サービスプリンシパルとして記録していたため、`role-assumable-by-anyone`(最大 Critical)
+  の主力検出をすり抜けていた。`Service:"*"` も `anonymous` として扱うよう統一。
+  回帰テストを追加(selftest 368→369 checks)。
+
 ## [1.9.0] - 2026-07-03 — RAM ロール権限分析(CIEM / attack path)
 
 ### Added

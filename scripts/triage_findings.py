@@ -1001,7 +1001,14 @@ class Triage:
             if not isinstance(principal, dict):
                 continue
             for svc in _str_list(principal.get("Service")):
-                services.append(svc)
+                # A bare "*" under Service is an open trust boundary too (any
+                # service can assume), not a named service principal — treat it
+                # like RAM:* / Federated:* so it still triggers the anyone-assume
+                # finding instead of being filed as an ordinary service.
+                if svc.strip() == "*":
+                    anonymous = True
+                else:
+                    services.append(svc)
             for ram in _str_list(principal.get("RAM")):
                 if ram.strip() == "*":
                     anonymous = True
